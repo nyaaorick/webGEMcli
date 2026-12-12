@@ -56,7 +56,7 @@ const card = (...children) => node('div', { role: 'alertdialog' }, '', ...childr
 const group = (...children) => node('div', { class: 'card-actions' }, '', ...children);
 const wrap = child => node('div', {}, '', child);
 const heading = text => node('h2', {}, text, node('span', {}, text));
-const selectors = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]', 'button[data-test-id*="allow"]'];
+const selectors = ['button[aria-label*="Allow"]', 'button[data-test-id*="allow"]'];
 const visible = el => el.getAttribute('class') !== 'invisible';
 const inlineV2Card = (disabledAttrs = {}) => node(
     'remy-confirmation-card-v2',
@@ -87,9 +87,6 @@ const fixtures = [
     ['Curly apostrophe', true, card(button('Allow'), button('Don’t allow'))],
     ['Deny and controls in separate wrappers within a card', true, card(wrap(button('Allow')), wrap(button('Deny')))],
     ['Shared action group', true, group(wrap(button('Allow once')), wrap(button('Deny')))],
-    ['Simplified Chinese', true, card(button('仅允许这一次'), button('不允许'))],
-    ['Traditional Chinese', true, card(button('允許這次'), button('拒絕'))],
-    ['Localized waiting title', true, card(heading('等待您的輸入'))],
     ['Accessible labels and role buttons', true, group(
         node('div', { role: 'button', 'aria-label': 'Allow once' }),
         node('div', { role: 'button', 'aria-label': 'Don’t allow' }),
@@ -131,7 +128,6 @@ const allowFixtures = [
     ['Inline v2 card prefers Always allow over Allow once', 'Always allow', node('message-content', {}, '', inlineV2Card())],
     ['Always allow wins regardless of order', 'Always allow', card(button('Allow once'), button('Allow'), button('Always allow'), button("Don't allow"))],
     ['Only Always allow is clicked', 'Always allow', card(button('Always allow'), button("Don't allow"))],
-    ['Simplified Chinese always allow', '始终允许', card(button('仅允许这一次'), button('始终允许'), button('不允许'))],
     ['Accessible-label always allow', 'Always allow', group(
         node('div', { role: 'button', 'aria-label': 'Allow once' }),
         node('div', { role: 'button', 'aria-label': 'Always allow' }),
@@ -139,7 +135,6 @@ const allowFixtures = [
     )],
     ['Falls back to Allow once without an always option', 'Allow once', card(button('Allow once'), button("Don't allow"))],
     ['Falls back to plain Allow without always or once', 'Allow', card(button('Allow'), button('Deny'))],
-    ['Traditional Chinese falls back to allow this time', '允許這次', card(button('允許這次'), button('拒絕'))],
     ['Waiting card without controls has nothing to click', null, card(heading('Waiting for your input'))],
     ['Expired disabled card has nothing to click', null, node('message-content', {}, '',
         inlineV2Card({ disabled: 'true', 'aria-disabled': 'true' }),

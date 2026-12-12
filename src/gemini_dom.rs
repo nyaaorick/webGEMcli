@@ -70,14 +70,11 @@ impl Default for DomSelectors {
             ],
             send_button: vec![
                 "button[aria-label*=\"Send\"]".into(),
-                "button[aria-label*=\"发送\"]".into(),
-                "button[aria-label*=\"提交\"]".into(),
                 "button[data-test-id=\"send-button\"]".into(),
                 "button.send-button".into(),
             ],
             stop_button: vec![
                 "button[aria-label*=\"Stop\"]".into(),
-                "button[aria-label*=\"停止\"]".into(),
                 "button[data-test-id=\"stop-button\"]".into(),
                 "button.stop-button".into(),
             ],
@@ -96,7 +93,6 @@ impl Default for DomSelectors {
             ],
             approval_button: vec![
                 "button[aria-label*=\"Allow\"]".into(),
-                "button[aria-label*=\"允许\"]".into(),
                 "button[data-test-id*=\"allow\"]".into(),
             ],
             mode_button: vec![
@@ -117,8 +113,6 @@ impl Default for DomSelectors {
                 "button[aria-label*=\"Upload & tools\"]".into(),
                 "button[aria-label*=\"Upload\"]".into(),
                 "button[aria-label*=\"Add files\"]".into(),
-                "button[aria-label*=\"上传\"]".into(),
-                "button[aria-label*=\"添加文件\"]".into(),
                 "button[data-test-id=\"open-upload-menu-button\"]".into(),
                 "button[data-test-id=\"local-images-files-uploader-button\"]".into(),
             ],
@@ -300,14 +294,14 @@ async fn probe_page_inner(
             const alertNodes = Array.from(document.querySelectorAll('[role="alert"],[role="dialog"],snack-bar-container,.captcha-container'))
                 .filter(n => isVis(n) && !n.closest('model-response,message-content,user-query'));
             const alertText = alertNodes.map(n => (n.innerText || '').toLowerCase()).join(' ');
-            const captcha = isSorryUrl || hasCaptchaFrame || /unusual traffic|verify (?:that )?you are human|人机验证/.test(alertText);
-            const rateLimited = /too many requests|rate[- ]limit|usage limit|reached (?:your|the) .*limit|limit for .* reached|请求过于频繁|超出.{{0,12}}(?:限额|限制)|达到.{{0,12}}(?:上限|限额)/.test(alertText);
+            const captcha = isSorryUrl || hasCaptchaFrame || /unusual traffic|verify (?:that )?you are human/.test(alertText);
+            const rateLimited = /too many requests|rate[- ]limit|usage limit|reached (?:your|the) .*limit|limit for .* reached/.test(alertText);
             let retryAfter = 0;
             if (rateLimited) {{
-                const timing = alertText.match(/(?:try again in|retry (?:in|after)|wait|请等待|后重试)\s*(.*)/)?.[1] || alertText;
-                for (const match of timing.matchAll(/(\d+)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b|小时|分钟|分|秒)/g)) {{
+                const timing = alertText.match(/(?:try again in|retry (?:in|after)|wait)\s*(.*)/)?.[1] || alertText;
+                for (const match of timing.matchAll(/(\d+)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b|seconds?|secs?|s\b)/g)) {{
                     const unit = match[2];
-                    retryAfter += Number(match[1]) * (/^h|小时/.test(unit) ? 3600 : /^m|分/.test(unit) ? 60 : 1);
+                    retryAfter += Number(match[1]) * (unit[0] === 'h' ? 3600 : unit[0] === 'm' ? 60 : 1);
                 }}
                 if (!retryAfter) {{
                     const clock = timing.match(/\b(\d+):(\d\d)(?::(\d\d))?\b/);
@@ -479,8 +473,7 @@ async fn locate_approval_allow_point(
             }}
             if (typeof el.scrollIntoView === 'function') el.scrollIntoView({{ block: 'center', inline: 'center' }});
             const r = el.getBoundingClientRect();
-            const always = /always|始终|始終|总是|總是/u.test(
-                `${{el.innerText || ''}} ${{el.getAttribute('aria-label') || ''}}`.toLowerCase());
+            const always = `${{el.innerText || ''}} ${{el.getAttribute('aria-label') || ''}}`.toLowerCase().includes('always');
             if ({click_flag}) el.click();
             return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, always }};
         }})()"#
@@ -1173,13 +1166,7 @@ async fn locate_upload_menu_item_point(
             const isLocalUpload = (el) => {{
                 if ((el.getAttribute('data-test-id') || '') === 'local-images-files-uploader-button') return true;
                 const text = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                if (text.includes('upload files') || text.includes('upload file') || text.includes('from computer') || text.includes('上传文件') || text.includes('从电脑上传')) {{
-                    return true;
-                }}
-                if (text.includes('上传') && !text.includes('drive') && !text.includes('云端硬盘') && !text.includes('more uploads') && !text.includes('github') && !text.includes('code')) {{
-                    return true;
-                }}
-                return false;
+                return text.includes('upload file') || text.includes('from computer');
             }};
             for (const q of {sel_json}) {{
                 for (const el of document.querySelectorAll(q)) {{
@@ -1252,7 +1239,7 @@ async fn probe_attachment_status(
             if (quota) {{
                 upload_error = (quota.innerText || 'file upload quota exceeded').trim();
             }} else {{
-                const errKeywords = ['failed', 'error', 'unsupported', 'too large', "can't upload", 'cannot upload', 'limit', 'exceeded', '失败', '不支持', '过大', '上限'];
+                const errKeywords = ['failed', 'error', 'unsupported', 'too large', "can't upload", 'cannot upload', 'limit', 'exceeded'];
                 for (const el of document.querySelectorAll('snack-bar-container, [role="alert"]')) {{
                     if (!isVis(el) || el.closest('model-response, message-content, user-query')) continue;
                     const txt = (el.innerText || '').trim();
@@ -1486,7 +1473,7 @@ mod tests {
             "hydrogen"
         ));
         assert!(web_model_matches(Some("4 Hydrogen"), "4 hydrogen"));
-        assert!(web_model_matches(Some("深度思考 · Pro"), "深度思考"));
+        assert!(web_model_matches(Some("Thinking · Pro"), "thinking"));
         assert!(!web_model_matches(Some("Neon"), "Hydrogen"));
         assert!(!web_model_matches(Some("Neon Medium"), "Hydrogen"));
         assert!(!web_model_matches(None, "Hydrogen"));

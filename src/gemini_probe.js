@@ -21,31 +21,29 @@ function scanApprovalCards(document, approvalSelectors, isVisible) {
     const inInlineCard = el => !!el.closest(inlineCards) && !el.closest('user-query');
     const visible = el => el && isVisible(el) && !el.closest(hidden) && (!el.closest(prose) || inInlineCard(el));
     const enabledControl = el => !el.disabled && !el.closest(disabled);
-    const label = text => (text || '').normalize('NFKC').replace(/[‘’]/g, "'")
-        .trim().replace(/\s+/g, ' ').replace(/[.!?:。！？：]+$/u, '').toLowerCase();
-    const waits = /^(?:waiting for your input|(?:正在)?等待(?:(?:你|您)(?:的)?|用户|使用者)?(?:输入|輸入|确认|確認|操作))$/u;
-    const allow = /^(?:allow(?: once| this time)?|always allow|(?:始终|始終|总是|總是|仅|僅|只)?(?:允许|允許)(?:一次|这一次|這一次|此次|这次|這次)?)$/u;
-    const deny = /^(?:don't allow|do not allow|deny|decline|reject|不(?:允许|允許)|拒[绝絕])$/u;
-    const allowOnce = /^(?:allow once|allow this time|(?:仅|僅|只)?(?:允许|允許)(?:一次|这一次|這一次|此次|这次|這次)|(?:仅|僅|只)(?:允许|允許))$/u;
-    const allowPlain = /^(?:allow|允许|允許)$/u;
-    const allowAlways = /always|始终|始終|总是|總是/u;
-    const allowRank = labels => labels.some(text => allowAlways.test(text)) ? 0
-        : labels.some(text => allowOnce.test(text)) ? 1
-            : labels.some(text => allowPlain.test(text)) ? 2 : 3;
+    const label = text => (text || '').replace(/[‘’]/g, "'")
+        .trim().replace(/\s+/g, ' ').replace(/[.!?:]+$/, '').toLowerCase();
+    const WAITING_TITLE = 'waiting for your input';
+    const ALLOW_ONCE = new Set(['allow once', 'allow this time']);
+    const ALLOW = new Set(['allow', 'always allow', ...ALLOW_ONCE]);
+    const DENY = new Set(["don't allow", 'do not allow', 'deny', 'decline', 'reject']);
+    const allowRank = labels => labels.some(text => text.includes('always')) ? 0
+        : labels.some(text => ALLOW_ONCE.has(text)) ? 1
+            : labels.includes('allow') ? 2 : 3;
 
     function hasWaitingTitle(region) {
-        if (waits.test(label(region.getAttribute('aria-label')))) return true;
+        if (label(region.getAttribute('aria-label')) === WAITING_TITLE) return true;
         const titles = [...region.children, ...region.querySelectorAll(headings)];
         return titles.some(node => visible(node) && !node.matches(controls)
-            && (node.children.length === 0 || node.matches(headings)) && waits.test(label(node.innerText)));
+            && (node.children.length === 0 || node.matches(headings)) && label(node.innerText) === WAITING_TITLE);
     }
 
     const byRegion = new Map();
     for (const control of document.querySelectorAll(controls)) {
         if (!visible(control) || !enabledControl(control)) continue;
         const labels = [control.innerText, control.getAttribute('aria-label')].map(label);
-        const decision = labels.some(text => deny.test(text)) ? 2
-            : labels.some(text => allow.test(text)) || approvalSelectors.some(q => control.matches(q)) ? 1 : 0;
+        const decision = labels.some(text => DENY.has(text)) ? 2
+            : labels.some(text => ALLOW.has(text)) || approvalSelectors.some(q => control.matches(q)) ? 1 : 0;
         if (!decision) continue;
         const rank = decision === 1 ? allowRank(labels) : -1;
         const parent = control.parentElement;
@@ -88,7 +86,7 @@ function replyFingerprint(text) {
 function modeControlLabel(el) {
     const values = [el.innerText, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.getAttribute?.('data-mode')];
     for (const value of values.filter(Boolean)) {
-        const label = String(value).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+        const label = String(value).trim().replace(/\s+/g, ' ').toLowerCase();
         if (/^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/.test(label)) return label.match(/chat|task/)[0];
     }
     const testId = el.getAttribute?.('data-test-id') || '';
