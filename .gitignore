@@ -1,0 +1,14 @@
+/target/
+.runtime/
+*.key
+secret.key
+current-mcp-url.txt
+*.log
+.mcp-trash/
+.claude/
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.pyc
+/dist/

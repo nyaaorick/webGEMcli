@@ -1,0 +1,48 @@
+# Read-only tool response budget (bytes); bash has a separate 64 KiB per-stream cap.
+max_response_bytes = 98304
+# All eight tools (read, code_search, git_diff, write, edit, bash, get_pending_task,
+# report_task_done) are always on.
+# bash is an unrestricted OS shell: it is NOT a sandbox and bypasses the write
+# fences below.
+# Opt-in unrestricted filesystem mode (allows absolute/cross-directory paths;
+# allowlist.toml and secret.key remain protected). Off by default (safe-by-default).
+# allow_unrestricted_fs = false
+# Optional extra read-only directories for read and code_search.
+# extra_read_roots = []
+
+# Presets back server-side acceptance commands (`--acceptance preset:<name>`).
+# The shipped presets cannot change tracked files: cargo_check and git_readonly
+# are read_only = true, and cargo_test can only run tests, never build/run/install.
+#
+# Need `cargo run`, `git commit`, etc. as acceptance presets? See
+# examples/allowlist.writable.toml and copy what you need into this file.
+
+# Write scopes apply to edit and write (not bash). An empty allowlist does not narrow the workspace.
+allowed_write_globs = []
+forbidden_paths = []
+
+[redaction]
+enabled = true
+block_sensitive_files = true
+# extra_patterns = []
+# allow_paths = []
+
+[presets.cargo_check]
+read_only = true
+program = "cargo"
+fixed_args = ["check", "--message-format=short"]
+allow_extra_args = false
+
+# Tests can write files and hang, so read_only stays false.
+[presets.cargo_test]
+program = "cargo"
+fixed_args = ["test"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_:\\-]+$"
+
+[presets.git_readonly]
+read_only = true
+program = "git"
+# Used when the acceptance command passes no arguments.
+default_args = ["status", "--short"]
+allowed_subcommands = ["status", "diff", "log", "branch"]

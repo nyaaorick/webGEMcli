@@ -1,0 +1,25 @@
+# Go workspace allowlist example — copy or pass via `--allowlist` outside `--root`.
+# `go_vet` and `git_readonly` are `read_only = true`; presets back `--acceptance preset:<name>`.
+# `go_test` is `read_only = false` because tests may write files or run arbitrary test binaries.
+
+max_response_bytes = 98304
+
+[presets.go_vet]
+read_only = true
+program = "go"
+fixed_args = ["vet", "./..."]
+allow_extra_args = false
+
+[presets.go_test]
+read_only = false
+program = "go"
+fixed_args = ["test"]
+default_args = ["./..."]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./\\-=]+$"
+
+[presets.git_readonly]
+read_only = true
+program = "git"
+default_args = ["status", "--short"]
+allowed_subcommands = ["status", "diff", "log", "branch"]

@@ -1,0 +1,29 @@
+{
+  "source": "Gemini Web DOM observed on 2026-12-12 in a fresh /devmode tab after readyState=complete; labels and UI text only",
+  "input": {
+    "tag": "DIV",
+    "role": "textbox",
+    "ancestors": ["div", "rich-textarea", "div", "div", "div", "div", "div", "fieldset", "div", "input-area-v2", "div", "input-container"]
+  },
+  "controls": [
+    {
+      "tag": "BUTTON",
+      "text": "Chat",
+      "ariaPressed": "true",
+      "class": "mat-ripple gem-segmented-button-action ng-star-inserted",
+      "parentTag": "GEM-SEGMENTED-BUTTON",
+      "parentClass": "gem-segmented-button gem-segmented-button-selected gem-segmented-button-size-small",
+      "disabled": false
+    },
+    {
+      "tag": "BUTTON",
+      "text": "Task",
+      "ariaPressed": "false",
+      "class": "mat-ripple gem-segmented-button-action ng-star-inserted",
+      "parentTag": "GEM-SEGMENTED-BUTTON",
+      "parentClass": "gem-segmented-button gem-segmented-button-size-small",
+      "disabled": false
+    }
+  ],
+  "ancestorsFromControl": ["gem-segmented-button", "div", "gem-segmented-button-row", "chat-spark-toggle", "div", "input-container"]
+}

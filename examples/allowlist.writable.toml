@@ -1,0 +1,31 @@
+# OPT-IN writable presets — NOT loaded by default.
+#
+# The shipped allowlist.toml cannot mutate tracked files: cargo_check and
+# git_readonly are read_only = true, and cargo_test may only run tests.
+#
+# Copy the two sections below into your own allowlist.toml if you want delegated
+# acceptance commands (`--acceptance preset:<name>`) to run `cargo run`, rewrite
+# git history, etc. These presets are NOT snapshotted and cannot be undone.
+#
+# Keep this file outside the workspace you expose with --root: the gateway reads
+# the allowlist from --allowlist (or next to the executable), never from --root.
+
+# Read-only response budget; does not change bash's existing head/tail cap.
+max_response_bytes = 98304
+
+# Writable presets are operator-authorized, not OS-level sandboxes.
+# Cargo may execute build scripts/programs; neither preset snapshots its effects.
+[presets.cargo_any]
+read_only = false
+program = "cargo"
+default_args = ["check", "--message-format=short"]
+allow_extra_args = true
+allowed_subcommands = ["build", "check", "clippy", "fmt", "run", "test"]
+
+# Local development only: destructive cleanup and network commands stay excluded.
+[presets.git_any]
+read_only = false
+program = "git"
+default_args = ["status", "--short"]
+allow_extra_args = true
+allowed_subcommands = ["status", "diff", "log", "show", "branch", "add", "commit", "switch", "checkout", "restore", "stash", "merge", "rebase", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "tag"]

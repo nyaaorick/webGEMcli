@@ -1,0 +1,33 @@
+# Python workspace allowlist example — copy or pass via `--allowlist` outside `--root`.
+# `ruff_check`, `mypy_check`, and `git_readonly` are `read_only = true`; presets back `--acceptance preset:<name>`.
+# `ruff_check` and `mypy_check` disallow leading `-` in `allowed_arg_pattern` to block flags with disk-write
+# or side-effect behavior (e.g. `--fix`, `--unsafe-fixes`, `--add-noqa`, `--install-types`).
+# `pytest_run` is `read_only = false` because tests may write files or run arbitrary project code.
+
+max_response_bytes = 98304
+
+[presets.ruff_check]
+read_only = true
+program = "ruff"
+fixed_args = ["check"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.][a-zA-Z0-9_./\\-]*$"
+
+[presets.mypy_check]
+read_only = true
+program = "mypy"
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.][a-zA-Z0-9_./\\-]*$"
+
+[presets.pytest_run]
+read_only = false
+program = "pytest"
+default_args = ["-q"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./:\\-=]+$"
+
+[presets.git_readonly]
+read_only = true
+program = "git"
+default_args = ["status", "--short"]
+allowed_subcommands = ["status", "diff", "log", "branch"]
