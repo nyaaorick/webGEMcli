@@ -952,17 +952,25 @@ impl DelegatePage<'_> {
         } else {
             opts.mention.as_deref()
         };
+        // Name the tools after the Gemini app the user registered (--mention), not a fixed brand:
+        // Gemini abandons the task when told to use a toolset name it cannot see.
+        let app = opts
+            .mention
+            .as_deref()
+            .map(|m| m.trim().trim_start_matches('@'))
+            .filter(|m| !m.is_empty())
+            .unwrap_or("webgemcli");
         let mut trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
             format!(
-                "Please call webgemcli tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
+                "Please call {app} tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
             )
         } else if opts.allow_text_sentinel {
             format!(
-                "Please call webgemcli tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using webgemcli tools (batch edits into as few edit calls as practical and verify with bash), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: WEBGEMCLI_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
+                "Please call {app} tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using {app} tools (batch edits into as few edit calls as practical and verify with bash), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: WEBGEMCLI_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
             )
         } else {
             format!(
-                "Please call webgemcli tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using webgemcli tools (batch edits into as few edit calls as practical and verify with bash), and call `report_task_done` with task_id=\"{task_id}\" when finished."
+                "Please call {app} tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using {app} tools (batch edits into as few edit calls as practical and verify with bash), and call `report_task_done` with task_id=\"{task_id}\" when finished."
             )
         };
         if !validated_attachments.is_empty() {
