@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webgemcli delegate replay (task_20261212_221058_45372f)</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #11161d;
+    --border: #262e38;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --ts: #79c0ff;
+    --tool: #d2a8ff;
+    --ok: #7ee787;
+    --err: #ff7b72;
+    --warn: #e3b341;
+    --key: #79c0ff;
+    --str: #a5d6ff;
+    --num: #79c0ff;
+    --bool: #ff7b72;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+  }
+
+  /* Fit the whole replay (caption, terminals, trigger strip, controls) in one viewport;
+     the terminals take whatever height is left and scroll internally. */
+  body {
+    box-sizing: border-box;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 16px 14px;
+    gap: 12px;
+  }
+
+  body > * { flex-shrink: 0; }
+
+  .caption {
+    width: 100%;
+    max-width: 1280px;
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+
+  .caption code {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .stage {
+    width: 100%;
+    max-width: 1280px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    gap: 14px;
+    align-items: stretch;
+    flex: 1 1 auto;
+    flex-shrink: 1;
+    min-height: 0;
+  }
+
+  @media (max-width: 900px) {
+    .stage {
+      grid-template-columns: 1fr;
+      grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    }
+  }
+
+  .pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .pane-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .terminal {
+    padding: 14px 16px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.52;
+    flex: 1 1 auto;
+    min-height: 120px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .line {
+    margin: 0;
+  }
+
+  .line-cmd {
+    color: var(--text);
+    margin-bottom: 8px;
+  }
+
+  .line-cmd .prompt {
+    color: var(--ok);
+    user-select: none;
+  }
+
+  .line-meta {
+    color: var(--muted);
+    margin: 2px 0;
+  }
+
+  .cursor {
+    display: inline-block;
+    width: 7px;
+    height: 1.05em;
+    vertical-align: text-bottom;
+    background: var(--text);
+    margin-left: 1px;
+  }
+
+  .cursor.blink {
+    animation: blink 1s steps(1, end) infinite;
+  }
+
+  @keyframes blink {
+    50% { opacity: 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cursor.blink { animation: none; }
+  }
+
+  .line-progress .ts {
+    color: var(--ts);
+  }
+
+  .line-progress .tool {
+    color: var(--tool);
+  }
+
+  .line-progress .body {
+    color: var(--text);
+  }
+
+  .line-progress.is-error .body {
+    color: var(--err);
+  }
+
+  .line-progress.is-accept .tool,
+  .line-progress.is-status .tool {
+    color: var(--ok);
+  }
+
+  .line-approve {
+    color: var(--warn);
+    margin: 2px 0 8px;
+  }
+
+  .line-json {
+    margin: 0;
+    color: var(--text);
+  }
+
+  .j-key { color: var(--key); }
+  .j-str { color: var(--str); }
+  .j-num { color: var(--num); }
+  .j-bool { color: var(--bool); }
+  .j-punct { color: var(--muted); }
+
+  .trigger-strip {
+    width: 100%;
+    max-width: 1280px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .trigger-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+
+  .trigger-body {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+
+  .trigger-body.visible {
+    opacity: 1;
+  }
+
+  .controls {
+    width: 100%;
+    max-width: 1280px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .controls button {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .controls button:hover {
+    border-color: var(--muted);
+  }
+
+  .seek {
+    flex: 1;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    position: relative;
+  }
+
+  .seek-track {
+    width: 100%;
+    height: 4px;
+    background: var(--border);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .seek-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--ts);
+  }
+
+  .clock {
+    min-width: 96px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+  <p class="caption">Replay of a real webgemcli delegation run recorded 2026-12-12 (task_20261212_221058_45372f). Left: the host agent's wrapper call, silent until it exits. Right: <code>webgemcli task watch</code> output for the same task, captured from the gateway. Text is verbatim; time is compressed.</p>
+
+  <main class="stage">
+    <section class="pane" aria-label="host agent">
+      <div class="pane-label">host agent</div>
+      <div class="terminal" id="leftTerminal"></div>
+    </section>
+
+    <section class="pane" aria-label="second terminal">
+      <div class="pane-label">second terminal</div>
+      <div class="terminal" id="rightTerminal"></div>
+    </section>
+  </main>
+
+  <aside class="trigger-strip" aria-label="Message typed into Gemini Web">
+    <div class="trigger-label">Message typed into Gemini Web</div>
+    <div class="trigger-body" id="triggerBox"></div>
+  </aside>
+
+  <div class="controls" aria-label="Playback controls">
+    <button type="button" id="playBtn">Pause</button>
+    <button type="button" id="restartBtn">Restart</button>
+    <div class="seek" id="seekBar" role="slider" tabindex="0" aria-label="Replay progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="seek-track"><div class="seek-fill" id="seekFill"></div></div>
+    </div>
+    <span class="clock" id="clock">00:00 / 00:30</span>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  const DISPATCH_CMD =
+    "examples/dispatch-delegate.sh --task-file task.md --target-dir . --mode new --template build --acceptance 'preset:cargo_check' --mention gemlatch --auto-switch-workspace";
+
+  const WATCH_CMD = "webgemcli task watch task_20261212_221058_45372f";
+
+  // Exact non-read-only trigger message from src/delegate/watchdog.rs (app="gemlatch").
+  const TRIGGER_TEXT =
+    'Please call gemlatch tool `get_pending_task` with task_id="task_20261212_221058_45372f" to read the full specification, complete the task using gemlatch tools (batch edits into as few edit calls as practical and verify with bash), and call `report_task_done` with task_id="task_20261212_221058_45372f" when finished.';
+
+  // Verbatim header, 24 [mm:ss] lines, and footer from target/demo-run/task-watch.txt,
+  // paired with recorded elapsed_ms from target/demo-run/events.json.
+  const WATCH_HEADER =
+    "webgemcli task watch: following task_20261212_221058_45372f (completed)";
+
+  const WATCH_LINES = [
+    { recordedMs: 14291, line: "[00:14] status    claimed (via get_pending_task)" },
+    { recordedMs: 14294, line: "[00:14] task      task_20261212_221058_45372f -> task claimed" },
+    { recordedMs: 19290, line: "[00:19] read      README.md:1-30 -> error" },
+    { recordedMs: 19623, line: "[00:19] bash      $ ls -la assets/ \u2026" },
+    { recordedMs: 19668, line: "[00:19] bash      $ ls -la assets/ -> exit 1 (0.0s)" },
+    { recordedMs: 23919, line: "[00:23] bash      $ pwd && ls -la && ls -la webGEMcli/ && ls -la webGEMcli/assets/ \u2026" },
+    { recordedMs: 23965, line: "[00:23] bash      $ pwd && ls -la && ls -la webGEMcli/ && ls -la webGEMcli/assets/ -> exit 0 (0.0s)" },
+    { recordedMs: 29761, line: "[00:29] read      webGEMcli/README.md:1-30" },
+    { recordedMs: 114584, line: "[01:54] edit      webGEMcli/README.md (+1 \u22121)" },
+    { recordedMs: 114809, line: "[01:54] bash      $ rm assets/demo.gif \u2026" },
+    { recordedMs: 114834, line: "[01:54] bash      $ rm assets/demo.gif -> exit 0 (0.0s)" },
+    { recordedMs: 123368, line: "[02:03] write     webGEMcli/assets/demo.html (27.8 KiB) (+788 \u22120)" },
+    { recordedMs: 129245, line: '[02:09] bash      $ wc -l assets/demo.html && ls -la assets/ && sed -n \'11p\' README.md && echo "---URL check---" && (grep -nE \'https?://\' a\u2026 \u2026' },
+    { recordedMs: 131509, line: '[02:11] bash      $ wc -l assets/demo.html && ls -la assets/ && sed -n \'11p\' README.md && echo "---URL check---" && (grep -nE \'https?://\' a\u2026 -> exit 0 (2.3s)' },
+    { recordedMs: 140196, line: "[02:20] bash      $ grep -nE '<!DOCTYPE|<\/html>|<style>|<\/style>|<script>|<\/script>' assets/demo.html \u2026" },
+    { recordedMs: 140241, line: "[02:20] bash      $ grep -nE '<!DOCTYPE|<\/html>|<style>|<\/style>|<script>|<\/script>' assets/demo.html -> exit 0 (0.0s)" },
+    { recordedMs: 197441, line: "[03:17] write     webGEMcli/assets/demo.html (25.5 KiB) (+117 \u2212359)" },
+    { recordedMs: 205115, line: '[03:25] bash      $ wc -l assets/demo.html && ls -la assets/ && sed -n \'11p\' README.md && echo "---URL check---" && (grep -nE \'https?://\' a\u2026 \u2026' },
+    { recordedMs: 205875, line: '[03:25] bash      $ wc -l assets/demo.html && ls -la assets/ && sed -n \'11p\' README.md && echo "---URL check---" && (grep -nE \'https?://\' a\u2026 -> exit 0 (0.8s)' },
+    { recordedMs: 214022, line: "[03:34] report    completed \u2026" },
+    { recordedMs: 214023, line: "[03:34] accept    running 1 acceptance command(s) (attempt 1/3)" },
+    { recordedMs: 214154, line: "[03:34] accept    passed (attempt 1/3) (0.1s)" },
+    { recordedMs: 214154, line: "[03:34] status    completed (acceptance gate passed)" },
+    { recordedMs: 214154, line: "[03:34] report    reported completed -> completed" }
+  ];
+
+  const WATCH_FOOTER =
+    "webgemcli task watch: task_20261212_221058_45372f finished with status completed";
+
+  // Verbatim target/demo-run/dispatch-output.txt.
+  // examples/dispatch-delegate.sh passes `--progress off` (line 277) and buffers
+  // stderr to a temp file until `webgemcli delegate` exits (line 366), so the
+  // wrapper stays silent during the run and prints this block only at [03:34].
+  const AUTO_APPROVE_LINE =
+    "[webGEMcli] Auto-approved a Gemini Web Allow/Deny card (Always allow).";
+
+  const FINAL_JSON_TEXT = `{
+  "task_id": "task_20261212_221058_45372f",
+  "status": "completed",
+  "exit_code": 0,
+  "exit_reason": "completed",
+  "duration_ms": 214183,
+  "mcp_tool_calls": 13,
+  "acceptance_passed": true,
+  "acceptance_attempts": 1,
+  "acceptance_summary": [
+    "preset:cargo_check => PASS (exit=0, 125ms)"
+  ],
+  "summary": "Replaced assets/demo.gif with a self-contained 494-line HTML/CSS/JS delegation demo at assets/demo.html and updated README.md line 11 with the local HTTP server demo instructions. The demo renders a scaled 960x540 dark-theme two-pane stage driven by a declarative 24s timeline (+3s final hold) via requestAnimationFrame, with play/pause, restart, clickable seek bar, Space/R shortcuts, and prefers-reduced-motion static final state.",
+  "changed_files": [
+    "webGEMcli/assets/demo.html",
+    "webGEMcli/assets/demo.gif",
+    "webGEMcli/README.md"
+  ],
+  "git_diff_stat": "",
+  "risk_points": [
+    "Visual layout and animation timing in assets/demo.html were verified via static checks and JS syntax validation rather than a live browser screenshot."
+  ],
+  "questions": [],
+  "blockers": []
+}`;
+
+  // Declarative timeline: ~30 s replay + 4 s final hold.
+  const ACTIVE_MS = 30000;
+  const HOLD_MS = 4000;
+  const LOOP_MS = ACTIVE_MS + HOLD_MS;
+  const CMD_END_MS = 2200;
+  const EVENTS_START_MS = 2800;
+  const EVENTS_END_MS = 28400;
+  const FINISH_AT_MS = 28900;
+
+  function formatClock(ms) {
+    const secs = Math.floor(ms / 1000);
+    const m = String(Math.floor(secs / 60)).padStart(2, "0");
+    const s = String(secs % 60).padStart(2, "0");
+    return `${m}:${s}`;
+  }
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function renderWatchLine(line) {
+    const stamp = line.slice(0, 7);
+    const toolCol = line.slice(8, 17);
+    const body = line.slice(18);
+    const toolTrim = toolCol.trim();
+    let cls = "";
+    if (body.includes("-> error") || body.includes("-> exit 1 ")) {
+      cls = " is-error";
+    } else if (toolTrim === "accept") {
+      cls = " is-accept";
+    } else if (toolTrim === "status") {
+      cls = " is-status";
+    }
+    return `<div class="line line-progress${cls}"><span class="ts">${escapeHtml(stamp)}</span> <span class="tool">${escapeHtml(toolCol)}</span> <span class="body">${escapeHtml(body)}</span></div>`;
+  }
+
+  function highlightJson(text) {
+    const escaped = escapeHtml(text);
+    return escaped.replace(
+      /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?)/g,
+      (match) => {
+        if (match.startsWith('"')) {
+          if (match.endsWith(":")) {
+            return `<span class="j-key">${match.slice(0, -1)}</span><span class="j-punct">:</span>`;
+          }
+          return `<span class="j-str">${match}</span>`;
+        }
+        if (match === "true" || match === "false" || match === "null") {
+          return `<span class="j-bool">${match}</span>`;
+        }
+        return `<span class="j-num">${match}</span>`;
+      }
+    );
+  }
+
+  function buildWatchTimeline() {
+    const MAX_GAP_MS = 12000;
+    const MIN_STEP_MS = 1200;
+    let accum = 0;
+    let prevMs = WATCH_LINES[0].recordedMs;
+    const positions = WATCH_LINES.map((entry, idx) => {
+      if (idx === 0) return 0;
+      const rawDelta = Math.max(0, entry.recordedMs - prevMs);
+      prevMs = entry.recordedMs;
+      const clamped = rawDelta === 0 ? MIN_STEP_MS * 0.45 : Math.min(rawDelta, MAX_GAP_MS) + MIN_STEP_MS;
+      accum += clamped;
+      return accum;
+    });
+    const totalCompressed = Math.max(accum, 1);
+
+    return WATCH_LINES.map((entry, idx) => ({
+      atMs: EVENTS_START_MS + (positions[idx] / totalCompressed) * (EVENTS_END_MS - EVENTS_START_MS),
+      html: renderWatchLine(entry.line)
+    }));
+  }
+
+  const WATCH_TIMELINE = buildWatchTimeline();
+  const FINAL_JSON_HTML = highlightJson(FINAL_JSON_TEXT);
+
+  const leftTerminalEl = document.getElementById("leftTerminal");
+  const rightTerminalEl = document.getElementById("rightTerminal");
+  const triggerBoxEl = document.getElementById("triggerBox");
+  const playBtn = document.getElementById("playBtn");
+  const restartBtn = document.getElementById("restartBtn");
+  const seekBar = document.getElementById("seekBar");
+  const seekFill = document.getElementById("seekFill");
+  const clockEl = document.getElementById("clock");
+
+  triggerBoxEl.textContent = TRIGGER_TEXT;
+
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let playing = !reducedMotion;
+  let elapsed = reducedMotion ? ACTIVE_MS : 0;
+  let lastFrame = null;
+  let lastRenderKey = "";
+
+  function renderAt(t) {
+    const clamped = Math.max(0, Math.min(LOOP_MS, t));
+    const displayT = Math.min(clamped, ACTIVE_MS);
+    const pct = (displayT / ACTIVE_MS) * 100;
+
+    seekFill.style.width = `${pct.toFixed(2)}%`;
+    seekBar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    clockEl.textContent = `${formatClock(displayT)} / ${formatClock(ACTIVE_MS)}`;
+
+    const leftCmdChars = clamped >= CMD_END_MS
+      ? DISPATCH_CMD.length
+      : Math.floor((clamped / CMD_END_MS) * DISPATCH_CMD.length);
+    const rightCmdChars = clamped >= CMD_END_MS
+      ? WATCH_CMD.length
+      : Math.floor((clamped / CMD_END_MS) * WATCH_CMD.length);
+    const started = clamped >= CMD_END_MS;
+    const watchCount = WATCH_TIMELINE.reduce((n, item) => (clamped >= item.atMs ? n + 1 : n), 0);
+    const finished = clamped >= FINISH_AT_MS;
+
+    const renderKey = `${leftCmdChars}|${rightCmdChars}|${started ? 1 : 0}|${watchCount}|${finished ? 1 : 0}`;
+    if (renderKey === lastRenderKey) return;
+    lastRenderKey = renderKey;
+
+    triggerBoxEl.classList.toggle("visible", started);
+
+    // Left terminal: host agent wrapper call, silent until exit at [03:34].
+    const leftParts = [];
+    const leftCmdCursor = !started ? '<span class="cursor"></span>' : "";
+    leftParts.push(
+      `<div class="line line-cmd"><span class="prompt">$ </span>${escapeHtml(DISPATCH_CMD.slice(0, leftCmdChars))}${leftCmdCursor}</div>`
+    );
+    if (started && !finished) {
+      leftParts.push('<div class="line"><span class="cursor blink"></span></div>');
+    } else if (finished) {
+      leftParts.push(`<div class="line line-approve">${escapeHtml(AUTO_APPROVE_LINE)}</div>`);
+      leftParts.push(`<div class="line line-json">${FINAL_JSON_HTML}</div>`);
+    }
+    leftTerminalEl.innerHTML = leftParts.join("");
+    leftTerminalEl.scrollTop = leftTerminalEl.scrollHeight;
+
+    // Right terminal: second terminal running `webgemcli task watch`.
+    const rightParts = [];
+    const rightCmdCursor = !started ? '<span class="cursor"></span>' : "";
+    rightParts.push(
+      `<div class="line line-cmd"><span class="prompt">$ </span>${escapeHtml(WATCH_CMD.slice(0, rightCmdChars))}${rightCmdCursor}</div>`
+    );
+    if (started) {
+      rightParts.push(`<div class="line line-meta">${escapeHtml(WATCH_HEADER)}</div>`);
+    }
+    for (let i = 0; i < watchCount; i++) {
+      rightParts.push(WATCH_TIMELINE[i].html);
+    }
+    if (finished) {
+      rightParts.push(`<div class="line line-meta">${escapeHtml(WATCH_FOOTER)}</div>`);
+    }
+    rightTerminalEl.innerHTML = rightParts.join("");
+    rightTerminalEl.scrollTop = rightTerminalEl.scrollHeight;
+  }
+
+  function syncPlayButton() {
+    playBtn.textContent = playing ? "Pause" : "Play";
+  }
+
+  function tick(now) {
+    if (lastFrame !== null && playing) {
+      elapsed += now - lastFrame;
+      if (elapsed >= LOOP_MS) {
+        elapsed = elapsed % LOOP_MS;
+      }
+    }
+    lastFrame = now;
+    renderAt(elapsed);
+    window.requestAnimationFrame(tick);
+  }
+
+  function togglePlay() {
+    playing = !playing;
+    if (playing && elapsed >= ACTIVE_MS) {
+      elapsed = 0;
+    }
+    syncPlayButton();
+  }
+
+  function restart() {
+    elapsed = 0;
+    playing = true;
+    syncPlayButton();
+    renderAt(elapsed);
+  }
+
+  function seekToClientX(clientX) {
+    const rect = seekBar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    elapsed = ratio * ACTIVE_MS;
+    renderAt(elapsed);
+  }
+
+  playBtn.addEventListener("click", togglePlay);
+  restartBtn.addEventListener("click", restart);
+
+  seekBar.addEventListener("click", (e) => seekToClientX(e.clientX));
+  seekBar.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      elapsed = Math.max(0, elapsed - 1500);
+      renderAt(elapsed);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      elapsed = Math.min(ACTIVE_MS, elapsed + 1500);
+      renderAt(elapsed);
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key === "r" || e.key === "R") {
+      e.preventDefault();
+      restart();
+    }
+  });
+
+  syncPlayButton();
+  renderAt(elapsed);
+  window.requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

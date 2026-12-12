@@ -8,7 +8,8 @@
 
 A single-binary bridge that lets terminal coding agents (Claude Code, Cursor, Antigravity) hand repo work to Gemini Web. The host agent runs `webgemcli delegate`, waits without spending tokens, and gets back a compact JSON report.
 
-<p align="center"><img src="assets/demo.gif" alt="webGEMcli delegation demo" width="820"></p>
+<p align="center"><img src="assets/demo.gif" alt="Replay of a real webgemcli delegation run" width="820"></p>
+<p align="center"><sub>Recorded from <a href="assets/demo.html">assets/demo.html</a>, a replay of a real run: verbatim output, compressed time.</sub></p>
 
 ## How it works
 
