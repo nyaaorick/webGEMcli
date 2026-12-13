@@ -92,7 +92,11 @@ impl TestServer {
         )
         .unwrap();
         assert_eq!(status, 200, "{resp}");
-        serde_json::from_str(&resp).unwrap()
+        let reply = resp
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap_or(&resp);
+        serde_json::from_str(reply).unwrap()
     }
 }
 

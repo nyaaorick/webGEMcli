@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod mcp_tests {
-    use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+    use crate::guard::ExecutionGuard;
     use crate::task_bus::{SubmitTaskRequest, TaskBus, TaskTemplate};
     use crate::tools::{
         AgentTools, CodeSearchArgs, McpServer, acceptance_guard_timeout_ms, tool_definitions,
@@ -16,7 +16,7 @@ mod mcp_tests {
     use rmcp::model::*;
     use std::fs;
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tempfile::{TempDir, tempdir};
     use tokio_util::sync::CancellationToken;
 
@@ -259,29 +259,145 @@ mod mcp_tests {
     }
 
     #[tokio::test]
-    async fn queued_tool_really_times_out_at_twenty_seconds() {
+    async fn contended_mutations_fail_fast_without_starting_or_consuming_acceptance_attempts() {
         let (_directory, server) = server();
         let core = server.core();
-        let lock = core.mutation.lock().await;
-        let start = Instant::now();
-        let output = tokio::time::timeout(
-            Duration::from_secs(25),
-            server.guarded_call(write_request("queued.txt"), CancellationToken::new()),
+        let bus = core.task_bus().unwrap();
+        let task = bus
+            .submit_task(
+                serde_json::from_value(serde_json::json!({
+                    "prompt": "Run checks",
+                    "acceptance_commands": ["echo ran > acceptance.txt"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+        let _lock = core.mutation.lock().await;
+        let request = |name, args: serde_json::Value| {
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone())
+        };
+        let calls = [
+            write_request("queued.txt"),
+            request("edit", serde_json::json!({"edits": []})),
+            request(
+                "bash",
+                serde_json::json!({"command": "echo ran > shell.txt"}),
+            ),
+            request(
+                "report_task_done",
+                serde_json::json!({
+                    "task_id": task.task_id, "status": "completed", "summary": "done"
+                }),
+            ),
+        ];
+        let results = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures_util::future::join_all(
+                calls
+                    .into_iter()
+                    .map(|call| server.guarded_call(call, CancellationToken::new())),
+            ),
         )
         .await
-        .unwrap()
-        .unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(HARD_TIMEOUT_MS));
-        let wire = serde_json::to_value(ServerResult::from(output)).unwrap();
-        assert_eq!(wire["isError"], true);
-        assert!(
-            wire["content"][0]["text"]
-                .as_str()
+        .expect("mutations should return busy well before the execution deadline");
+        for result in results {
+            let wire = serde_json::to_value(ServerResult::from(result.unwrap())).unwrap();
+            assert_eq!(wire["isError"], true, "{wire}");
+            assert!(
+                wire["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("workspace busy"),
+                "{wire}"
+            );
+        }
+        assert_eq!(
+            bus.get_task(&task.task_id)
                 .unwrap()
-                .contains("20000")
+                .task
+                .acceptance_attempts,
+            0
         );
+        for path in ["queued.txt", "shell.txt", "acceptance.txt"] {
+            assert!(!core.root().join(path).exists());
+        }
         assert_eq!(server.guard.cancel_all(), 0);
-        drop(lock);
+    }
+
+    #[tokio::test]
+    async fn git_diff_reads_changes_while_mutation_lock_is_held() {
+        let (_directory, server) = server();
+        let core = server.core();
+        let file = core.root().join("note.txt");
+        fs::write(&file, "before\n").unwrap();
+        for args in [&["init", "-q"], &["add", "note.txt"]] {
+            assert!(
+                crate::git_diff::git(core.root())
+                    .args(args)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let _lock = core.mutation.lock().await;
+        fs::write(file, "after\n").unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(3),
+            core.git_diff(Default::default(), CancellationToken::new()),
+        )
+        .await
+        .expect("git_diff should not queue behind a mutation");
+        assert!(output.contains("-before\n+after"), "{output}");
+    }
+
+    #[test]
+    fn search_matches_only_redacted_lines_and_protects_context() {
+        let (_directory, server) = server();
+        let core = server.core();
+        fs::write(
+            core.root().join("key.txt"),
+            concat!(
+                "-----BEGIN PRIVATE KEY-----\n",
+                "hidden-first-line\n",
+                "hidden-last-line\n",
+                "-----END PRIVATE KEY-----\n",
+                "visible\n",
+            ),
+        )
+        .unwrap();
+        let search = |pattern: &str| {
+            core.code_search_inner(
+                CodeSearchArgs {
+                    pattern: pattern.into(),
+                    subpath: None,
+                    glob: None,
+                    context: Some(2),
+                    max_hits: None,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        };
+        for pattern in ["absent", "hidden-last-line"] {
+            let output = search(pattern);
+            assert_eq!(output.text, "(no matches)\n");
+            assert_eq!(output.redacted, 0);
+        }
+        let output = search("^visible$");
+        assert!(
+            output.text.contains("key.txt:5: visible"),
+            "{}",
+            output.text
+        );
+        assert!(
+            output.text.contains("key.txt:3: [REDACTED:PRIVATE_KEY]"),
+            "{}",
+            output.text
+        );
+        assert!(!output.text.contains("hidden-"));
+        assert!(output.redacted > 0);
     }
 
     #[test]

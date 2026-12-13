@@ -61,7 +61,7 @@ On macOS, clear Gatekeeper's quarantine flag on a downloaded binary with `xattr 
 ./webgemcli --root /path/to/project --allowlist ./allowlist.toml --key-file ./secret.key
 
 # 2. Tunnel (Quick Tunnel: prints https://<name>.trycloudflare.com)
-cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate
+cloudflared tunnel --protocol http2 --url http://127.0.0.1:3006 --no-autoupdate
 
 # 3. Debug Chrome; sign in to Gemini once in this profile
 open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.webgemcli-chrome-profile"
@@ -89,9 +89,9 @@ Install the host-agent rule and check everything:
 
 ### Stable URL and background services
 
-A Quick Tunnel hostname changes on every restart (update the app URL in Gemini each time), rapid restarts can hit `HTTP 429`, and it refuses to start while `~/.cloudflared/config.yml` exists. For a stable URL use a [named tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/get-started/) pointing at `http://127.0.0.1:3006`.
+Use `--protocol http2` to avoid QUIC stalls on networks with unreliable UDP. A Quick Tunnel hostname changes on every restart (update the app URL in Gemini each time), rapid restarts can hit `HTTP 429`, and it refuses to start while `~/.cloudflared/config.yml` exists. For a stable URL use a [named tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/get-started/) pointing at `http://127.0.0.1:3006`.
 
-On macOS both processes can run as launchd agents (`~/Library/LaunchAgents/*.plist` with `RunAtLoad` and `KeepAlive`): one runs `webgemcli --root ... --allowlist ... --key-file ... --port 3006`, the other `cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 --url http://127.0.0.1:3006`. `doctor` finds cloudflared through its metrics server (`127.0.0.1:20241`-`20245`, `GET /quicktunnel`), so keep the metrics address in that range.
+On macOS both processes can run as launchd agents (`~/Library/LaunchAgents/*.plist` with `RunAtLoad` and `KeepAlive`): one runs `webgemcli --root ... --allowlist ... --key-file ... --port 3006`, the other `cloudflared tunnel --protocol http2 --no-autoupdate --metrics 127.0.0.1:20241 --url http://127.0.0.1:3006`. `doctor` finds cloudflared through its metrics server (`127.0.0.1:20241`–`20245`) using `GET /quicktunnel`. It also checks `GET /ready` and only reports PASS for HTTP 200 with a positive `readyConnections` count. A 503 with zero connections means the connector has no active edge connection, even if it still reports a hostname.
 
 ## Delegating
 
@@ -145,6 +145,10 @@ webgemcli workspace get | set /path/to/other/project
 Gemini asks before running tools that are not marked read-only (`write`, `edit`, `bash`, `report_task_done`). During a delegated task webGEMcli clicks **Always allow** (falling back to **Allow once**, then **Allow**), confirms the click took effect, and logs `[webGEMcli] Auto-approved ...`. Gemini then stops asking for that tool, including in your own chats. Cards that were already on the page before the task are left alone. With `--no-auto-approve`, when no button can be clicked, or after three approvals that do not clear the card, webGEMcli rings the bell, shows a desktop notification (`WEBGEMCLI_NO_NOTIFY=1` silences it) and exits `4`. Because `bash` bypasses write fences, use `--no-auto-approve` or `--isolate` if you do not want unattended commands. `--unrestricted-fs` does not change how cards appear.
 
 ## Tools
+
+The stateless Streamable HTTP endpoint uses SSE for POST replies and sends a keepalive comment every 10 seconds while idle. Clients should accept both `application/json` and `text/event-stream`, ignore SSE comments and wait for the matching JSON-RPC response. Keepalives cannot extend a client's fixed deadline. Prefer short shell commands and let `report_task_done` run the configured acceptance checks once.
+
+`bash`, acceptance checks, `write` and `edit` run one at a time. If the workspace stays busy for 500 ms, the waiting operation returns a busy error without starting. Retry after the active operation finishes. Read-only tools including `git_diff` remain available and may see changes in progress.
 
 | Tool | Hint | Behavior |
 |---|---|---|

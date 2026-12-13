@@ -19,6 +19,14 @@ pub(super) struct TunnelProbe {
     /// `None` for a named tunnel, whose hostname cloudflared does not report.
     pub public_origin: Option<String>,
     pub metrics_port: u16,
+    pub ready_status: Option<u16>,
+    pub ready_connections: Option<u64>,
+}
+
+impl TunnelProbe {
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready_status == Some(200) && self.ready_connections.is_some_and(|count| count > 0)
+    }
 }
 
 pub(super) fn build_doctor_report(
@@ -123,6 +131,18 @@ fn gateway_check(port: u16, health: &Result<HealthResponse, String>) -> DoctorCh
 
 fn tunnel_check(tunnel: Option<&TunnelProbe>) -> DoctorCheck {
     match tunnel {
+        Some(t) if !t.is_ready() => {
+            let status = t.ready_status
+                .map_or_else(|| "unreachable".into(), |s| format!("HTTP {s}"));
+            let count = t.ready_connections
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            check(
+                "tunnel",
+                Warn,
+                format!("cloudflared on port {} is not ready (/ready {status}, readyConnections: {count})", t.metrics_port),
+                Some("Check cloudflared logs and retry with --protocol http2 to avoid QUIC stalls. Verify /ready before using the public HTTPS tunnel.".into()),
+            )
+        }
         Some(t) => {
             let detail = match &t.public_origin {
                 Some(origin) => format!("cloudflared active ({origin})"),
@@ -134,7 +154,7 @@ fn tunnel_check(tunnel: Option<&TunnelProbe>) -> DoctorCheck {
             "tunnel",
             Warn,
             "no local cloudflared tunnel detected (metrics ports 20241-20245)",
-            Some("Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Start cloudflared tunnel --url http://127.0.0.1:<port>.".into()),
+            Some("Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Start cloudflared tunnel --protocol http2 --url http://127.0.0.1:<port>.".into()),
         ),
     }
 }
@@ -453,10 +473,27 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_tunnel_warns_with_readiness_and_http2_hint() {
+        let tunnel = TunnelProbe {
+            public_origin: None,
+            metrics_port: 20241,
+            ready_status: Some(503),
+            ready_connections: Some(0),
+        };
+        let check = tunnel_check(Some(&tunnel));
+        assert_eq!(check.status, Warn);
+        assert!(check.detail.contains("/ready HTTP 503"));
+        assert!(check.detail.contains("readyConnections: 0"));
+        assert!(check.hint.unwrap().contains("--protocol http2"));
+    }
+
+    #[test]
     fn active_tunnel_passes_and_serializes_origin_and_metrics_port() {
         let tunnel = TunnelProbe {
             public_origin: Some("https://test.trycloudflare.com".into()),
             metrics_port: 20241,
+            ready_status: Some(200),
+            ready_connections: Some(1),
         };
         let report = build_doctor_report(&options(true), healthy_gateway(), Some(tunnel), None);
         assert!(report.ok);

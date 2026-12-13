@@ -54,8 +54,7 @@ impl AgentTools {
         cancel: &CancellationToken,
         prepare: impl FnOnce(&[&WriteFence]) -> ToolResult<Vec<PreparedFile>>,
     ) -> ToolResult<ToolText> {
-        let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        let _operation = self.begin_mutation(cancel).await?;
         if cancel.is_cancelled() {
             return Err(problem("write cancelled; no files changed"));
         }

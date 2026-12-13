@@ -2572,9 +2572,15 @@ async fn doctor_subcommand_reports_all_states_and_formats() {
     assert_eq!(gateway["status"], "pass");
     let tunnel = skip_checks.iter().find(|c| c["name"] == "tunnel").unwrap();
     match tunnel["status"].as_str() {
-        Some("pass") => assert!(skip_json["tunnel"]["metrics_port"].is_u64()),
+        Some("pass") => {
+            assert!(skip_json["tunnel"]["metrics_port"].is_u64());
+            assert_eq!(skip_json["tunnel"]["ready_status"], 200);
+            assert!(skip_json["tunnel"]["ready_connections"].as_u64().unwrap() > 0);
+        }
         Some("warn") => {
-            assert!(skip_json.get("tunnel").is_none());
+            if skip_json.get("tunnel").is_some() {
+                assert!(tunnel["detail"].as_str().unwrap().contains("/ready"));
+            }
             assert!(
                 tunnel["hint"]
                     .as_str()

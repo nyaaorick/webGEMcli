@@ -310,7 +310,10 @@ pub(super) fn app_with_max_mcp_body(
     let tool_count = tool_definitions().len();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
-        .with_json_response(true)
+        // Open the POST stream before the tool finishes. JSON-only responses
+        // leave long shell and acceptance runs silent through the tunnel.
+        .with_json_response(false)
+        .with_sse_keep_alive(Some(Duration::from_secs(10)))
         .with_cancellation_token(shutdown)
         .disable_allowed_hosts()
         .with_allowed_origins([

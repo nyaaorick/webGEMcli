@@ -1,4 +1,4 @@
-use std::io::{self, Cursor};
+use std::io;
 use std::path::Path;
 
 use grep_regex::RegexMatcher;
@@ -65,13 +65,13 @@ impl AgentTools {
         let mut hits = 0;
         let mut redacted = 0usize;
         let mut limited = max_hits == 0;
-        let mut searcher = SearcherBuilder::new();
-        searcher
+        let mut searcher = SearcherBuilder::new()
             .line_number(true)
             .before_context(context)
             .after_context(context)
             .binary_detection(BinaryDetection::quit(b'\0'))
-            .heap_limit(Some(MAX_FILE_BYTES as usize));
+            .heap_limit(Some(MAX_FILE_BYTES as usize))
+            .build();
         for entry in walk(path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
@@ -102,9 +102,7 @@ impl AgentTools {
             if self.redactor.is_sensitive_file(&safe_path.path) {
                 continue;
             }
-            let relative = safe_path.display_path.clone();
-            // The whole file is redacted before matching, so a multi-line
-            // secret is hidden even when only one of its lines is a hit.
+            let relative = safe_path.display_path;
             let source = match read_lossy(&safe_path.path) {
                 Ok(Some(source)) => source,
                 Ok(None) => continue,
@@ -113,22 +111,33 @@ impl AgentTools {
                     continue;
                 }
             };
-            let (source, secrets) = self
-                .redactor
-                .redact_counted(text_kind_for_path(&safe_path.path), &source);
-            redacted += secrets;
-            let mut sink = SearchSink::new(max_hits - hits, context, self.response_bytes);
-            if let Err(error) =
-                searcher
-                    .build()
-                    .search_reader(&matcher, Cursor::new(source.as_bytes()), &mut sink)
-            {
+            // Probe the same bytes and line semantics, retaining no raw rows.
+            // Only candidates need full-file redaction (including PEM blocks
+            // starting outside the context window) and a second, safe search.
+            let mut candidate = false;
+            let probe = grep_searcher::sinks::Bytes(|_, _| {
+                candidate = true;
+                Ok(false)
+            });
+            if let Err(error) = searcher.search_slice(&matcher, source.as_bytes(), probe) {
                 output.push_str(&format!("{relative}: [search warning] {error}\n"));
                 continue;
             }
-            if sink.binary {
+            if !candidate {
                 continue;
             }
+            let (source, secrets) = self
+                .redactor
+                .redact_counted(text_kind_for_path(&safe_path.path), &source);
+            let mut sink = SearchSink::new(max_hits - hits, context, self.response_bytes);
+            if let Err(error) = searcher.search_slice(&matcher, source.as_bytes(), &mut sink) {
+                output.push_str(&format!("{relative}: [search warning] {error}\n"));
+                continue;
+            }
+            if sink.binary || sink.hits == 0 {
+                continue;
+            }
+            redacted += secrets;
             for (line, text) in sink.rows {
                 output.push_str(&format!("{relative}:{line}: {text}\n"));
                 if output.len() >= self.response_bytes {
@@ -218,7 +227,6 @@ impl AgentTools {
         args: GitDiffArgs,
         cancel: CancellationToken,
     ) -> ToolText {
-        let _operation = self.mutation.lock().await;
         let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
         match crate::git_diff::diff(
             &self.sandbox,

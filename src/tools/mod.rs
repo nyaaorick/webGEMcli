@@ -30,6 +30,7 @@ mod tests;
 pub use args::*;
 pub(crate) use helpers::{reject_reserved, reject_reserved_with_mode};
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
+const MUTATION_WAIT_MS: u64 = 500;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED: &str =
@@ -38,7 +39,7 @@ const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides six tools for a local workspace: read, code_search and git_diff are read-only; write, edit and bash change things. Find code with code_search, then read up to 8 line ranges per call (follow BATCH_READ_TRUNCATION JSON ranges to continue; output defaults to 96 KiB). Change files with edit (exact old_str -> new_str, atomic across files) or write (create or overwrite a whole file); pass the 16-hex sha256 from read as expected_sha256 to reject stale writes. Use git_diff for working-tree, staged or base-ref patches. bash runs `sh -c` as an unrestricted OS shell, not a sandbox and not undoable: avoid secrets in commands (logged locally) and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides six tools for a local workspace: read, code_search and git_diff are read-only; write, edit and bash change things. Find code with code_search, then read up to 8 line ranges per call (follow BATCH_READ_TRUNCATION JSON ranges to continue; output defaults to 96 KiB). Change files with edit (exact old_str -> new_str, atomic across files) or write (create or overwrite a whole file); pass the 16-hex sha256 from read as expected_sha256 to reject stale writes. Use git_diff for working-tree, staged or base-ref patches. bash runs `sh -c` as an unrestricted OS shell, not a sandbox and not undoable: avoid secrets in commands (logged locally) and inspect exit_code/timed_out/cancelled and the retained output tail. Prefer short commands and split long checks when possible. Run mutations one at a time. On workspace busy, wait for the active operation to finish before retrying.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " For a delegated task, call get_pending_task to read it and follow its completion instructions.";
 
@@ -93,7 +94,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             ),
             definition::<BashArgs>(
                 "bash",
-                "Execute an unrestricted `sh -c` command (NOT an OS sandbox, not undoable). command required; optional workspace-relative subpath; timeout_ms default 60000, maximum 300000. UTF-8; the entire process group is terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
+                "Execute an unrestricted `sh -c` command (NOT an OS sandbox, not undoable). command required; optional workspace-relative subpath; timeout_ms default 60000, maximum 300000. Prefer commands under 45 seconds because clients may impose their own deadline. UTF-8; the entire process group is terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
                 false,
             ),
         ]
@@ -112,7 +113,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
             let report_tool = Tool::new(
                 "report_task_done",
-                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
+                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks. Completion waits for configured acceptance commands. Do not submit duplicate reports while checks run.",
                 report_schema.as_object().expect("argument schema is an object").clone(),
             )
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
@@ -282,8 +283,9 @@ impl McpServer {
                 .as_ref()
                 .and_then(|a| a.get("timeout_ms"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(60_000)
-                .min(300_000)
+                .unwrap_or(crate::shell::DEFAULT_TIMEOUT_MS)
+                .min(crate::shell::MAX_TIMEOUT_MS)
+                .saturating_add(MUTATION_WAIT_MS)
                 .saturating_add(5_000)
         } else if request.name == "report_task_done" {
             let parsed = request.arguments.clone().and_then(|a| {
@@ -417,12 +419,18 @@ fn text_output(output: ToolText) -> ToolOutput {
     ToolOutput { content, is_error }
 }
 
-fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
-    acceptance_timeout_sec
-        .saturating_mul(cmd_count as u64)
-        .saturating_add(30)
-        .min(3600)
+fn acceptance_command_timeout_ms(seconds: u64) -> u64 {
+    seconds
+        .max(1)
         .saturating_mul(1000)
+        .min(crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS)
+}
+
+fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) -> u64 {
+    acceptance_command_timeout_ms(acceptance_timeout_sec)
+        .saturating_mul(cmd_count as u64)
+        .saturating_add(30_000)
+        .min(3_600_000)
 }
 
 fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, McpError> {
@@ -526,9 +534,9 @@ impl ServerHandler for McpServer {
 }
 
 /// Transport-independent core shared by every MCP call. The mutation lock
-/// serializes edit, write and bash. Each file is replaced atomically; a failed
-/// batch compensates all files it already replaced. Pre-write snapshots under
-/// `.mcp-trash/` remain available after a process crash.
+/// serializes edit, write, bash and acceptance runs. Each file is replaced
+/// atomically. A failed batch compensates all files it already replaced.
+/// Pre-write snapshots under `.mcp-trash/` remain available after a crash.
 pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
@@ -634,6 +642,24 @@ impl AgentTools {
             Ok(records) => serde_json::json!({"pending": records}),
             Err(error) => serde_json::json!({"error": error.to_string()}),
         }
+    }
+
+    /// Allow short overlapping edits to serialize without queuing behind a
+    /// long-running command for the entire tool deadline.
+    async fn begin_mutation(
+        &self,
+        cancel: &CancellationToken,
+    ) -> ToolResult<tokio::sync::MutexGuard<'_, ()>> {
+        let wait = std::time::Duration::from_millis(MUTATION_WAIT_MS);
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(helpers::problem("execution was cancelled before starting")),
+            result = tokio::time::timeout(wait, self.mutation.lock()) => result.map_err(|_| {
+                helpers::problem("workspace busy: another mutation is active. This operation did not start. Retry after it finishes.")
+            })?,
+        };
+        self.check_mutation()?;
+        Ok(guard)
     }
 
     fn check_mutation(&self) -> ToolResult<()> {

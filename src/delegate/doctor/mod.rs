@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::http::uri::Authority;
 use serde::{Deserialize, Serialize};
 
-use crate::local_http::get_json;
+use crate::local_http::{get_json, request_raw};
 
 use super::session::HealthResponse;
 use super::{CdpProbeResult, probe_cdp_status};
@@ -99,25 +99,37 @@ fn https_origin(url: &str) -> Option<String> {
 }
 
 async fn probe_cloudflared(port: u16) -> Option<TunnelProbe> {
-    let tunnel: QuickTunnel = get_json(port, "/quicktunnel", Duration::from_millis(500))
-        .await
-        .ok()?;
+    let timeout = Duration::from_millis(500);
+    let tunnel: QuickTunnel = get_json(port, "/quicktunnel", timeout).await.ok()?;
+    // A disconnected connector can still advertise its hostname. Keep the
+    // HTTP status even on 503 so the diagnostic can explain what failed.
+    let ready = request_raw(port, "GET", "/ready", None, timeout).await.ok();
+    let ready_connections = ready.as_ref().and_then(|response| {
+        let body: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+        body["readyConnections"].as_u64()
+    });
     let hostname = tunnel.hostname.trim();
     Some(TunnelProbe {
         public_origin: (!hostname.is_empty())
             .then(|| https_origin(&format!("https://{hostname}")))
             .flatten(),
         metrics_port: port,
+        ready_status: ready.map(|response| response.status),
+        ready_connections,
     })
 }
 
 async fn probe_local_tunnel() -> Option<TunnelProbe> {
+    let mut disconnected = None;
     for port in CLOUDFLARED_METRICS_PORTS {
         if let Some(tunnel) = probe_cloudflared(port).await {
-            return Some(tunnel);
+            if tunnel.is_ready() {
+                return Some(tunnel);
+            }
+            disconnected.get_or_insert(tunnel);
         }
     }
-    None
+    disconnected
 }
 
 pub async fn run_doctor(opts: DoctorOptions) -> i32 {
@@ -191,39 +203,70 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    async fn serve_once(body: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn serve_metrics(
+        host: &'static str,
+        ready: Option<(u16, &'static str)>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut request = String::new();
-            reader.read_line(&mut request).await.unwrap();
-            assert_eq!(request, "GET /quicktunnel HTTP/1.1\r\n");
-            loop {
-                request.clear();
-                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
-                if request == "\r\n" {
-                    break;
+            let responses = [
+                Some(("/quicktunnel", 200, host)),
+                ready.map(|(status, body)| ("/ready", status, body)),
+            ];
+            for (path, status, body) in responses.into_iter().flatten() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    request.clear();
+                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                    if request == "\r\n" {
+                        break;
+                    }
                 }
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
             }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
         });
         (port, server)
     }
 
+    const READY: Option<(u16, &str)> = Some((200, r#"{"readyConnections":1}"#));
+
+    #[tokio::test]
+    async fn cloudflared_probe_rejects_disconnected_or_unverified_tunnels() {
+        for ready in [
+            Some((503, r#"{"readyConnections":0}"#)),
+            Some((503, r#"{"readyConnections":1}"#)),
+            Some((200, r#"{"readyConnections":0}"#)),
+            Some((200, "malformed")),
+            None,
+        ] {
+            let (port, server) =
+                serve_metrics(r#"{"hostname":"example.trycloudflare.com"}"#, ready).await;
+            let tunnel = probe_cloudflared(port).await.unwrap();
+            assert!(!tunnel.is_ready());
+            assert_eq!(tunnel.ready_status, ready.map(|(status, _)| status));
+            server.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn cloudflared_probe_reports_the_quick_tunnel_https_origin() {
-        let (port, server) = serve_once(r#"{"hostname":"quick-name.trycloudflare.com"}"#).await;
+        let (port, server) =
+            serve_metrics(r#"{"hostname":"quick-name.trycloudflare.com"}"#, READY).await;
         let tunnel = probe_cloudflared(port).await.unwrap();
         assert_eq!(
             tunnel.public_origin.as_deref(),
             Some("https://quick-name.trycloudflare.com")
         );
+        assert!(tunnel.is_ready());
         assert_eq!(tunnel.metrics_port, port);
         server.await.unwrap();
     }
@@ -231,12 +274,13 @@ mod tests {
     #[tokio::test]
     async fn cloudflared_probe_accepts_named_tunnels_and_rejects_bad_hostnames() {
         for body in [r#"{"hostname":""}"#, r#"{"hostname":"user@evil.example"}"#] {
-            let (port, server) = serve_once(body).await;
+            let (port, server) = serve_metrics(body, READY).await;
             let tunnel = probe_cloudflared(port).await.unwrap();
+            assert!(tunnel.is_ready());
             assert!(tunnel.public_origin.is_none(), "{body}");
             server.await.unwrap();
         }
-        let (port, server) = serve_once(r#"{"tunnels":[]}"#).await;
+        let (port, server) = serve_metrics(r#"{"tunnels":[]}"#, None).await;
         assert!(probe_cloudflared(port).await.is_none());
         server.await.unwrap();
     }

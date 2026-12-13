@@ -70,18 +70,39 @@ def _spawn_server(exe, root, allowlist, port, key_path):
         raise
 
 
-def _rpc_port(port, key, method, params=None):
+def _rpc_result(content, content_type):
+    if content_type.startswith("application/json"):
+        return json.loads(content)
+    assert content_type.startswith("text/event-stream"), content_type
+    # Ignore comment keepalives, empty priming events and notifications.
+    for event in content.replace(b"\r\n", b"\n").split(b"\n\n"):
+        data = b"\n".join(line[5:].lstrip() for line in event.splitlines() if line.startswith(b"data:"))
+        if data:
+            message = json.loads(data)
+            if message.get("id") == 1 and ("result" in message or "error" in message):
+                return message
+    raise AssertionError("SSE stream ended without a JSON-RPC reply")
+
+
+def _rpc_port(port, key, method, params=None, *, expect_keepalive=False):
     payload = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params is not None:
         payload["params"] = params
     headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if method != "initialize":
         headers["MCP-Protocol-Version"] = "2025-11-25"
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=13 if expect_keepalive else 25)
     try:
         connection.request("POST", "/mcp/" + key, body=json.dumps(payload).encode(), headers=headers)
         response = connection.getresponse()
-        return json.loads(response.read())
+        assert response.status == 200, response.status
+        content_type = response.getheader("Content-Type", "")
+        if expect_keepalive:
+            assert content_type.startswith("text/event-stream"), content_type
+            # A silent command outlasts the socket timeout. Read a real SSE
+            # comment before the final response, while the command is running.
+            assert response.readline().startswith(b":"), "missing SSE keepalive"
+        return _rpc_result(response.read(), content_type)
     finally:
         connection.close()
 
@@ -106,22 +127,24 @@ def _verify_modes(exe, log, allowlist, base):
         reply = _rpc_port(default_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
         assert names == ALL_TOOLS, names
-        command = "[Console]::WriteLine('ok')" if sys.platform == "win32" else "printf 'ok\\n'"
+        command = "sleep 15 && printf 'ok\\n'"
         reply = _rpc_port(
             default_port, key, "tools/call",
-            {"name": "bash", "arguments": {"command": command, "timeout_ms": 15000}},
+            {"name": "bash", "arguments": {"command": command, "timeout_ms": 25000}},
+            expect_keepalive=True,
         )
         assert "error" not in reply, reply
         assert not reply["result"].get("isError", False), reply
-        text = "".join(item.get("text", "") for item in reply["result"]["content"])
-        assert "ok" in text, text
+        result = json.loads(reply["result"]["content"][0]["text"])
+        assert result["exit_code"] == 0 and result["stdout"].strip() == "ok", result
+        assert not result["timed_out"] and not result["cancelled"], result
         reply = _rpc_port(
             default_port, key, "tools/call",
             {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
         )
         assert "error" in reply, reply
         log(
-            "default spawn: tools=8; bash executes; "
+            "default spawn: tools=8; received SSE keepalive and final bash result; "
             f"removed shell_exec rejected code={reply['error'].get('code')}"
         )
     finally:
@@ -202,9 +225,8 @@ def _run(args):
         headers = {} if method == "initialize" else {"MCP-Protocol-Version": version}
         headers.update(extra_headers or {})
         content, received = request("POST", endpoint, payload, headers)
-        assert received.get("content-type", "").startswith("application/json"), received
         assert "mcp-session-id" not in received, "expected stateless HTTP"
-        result = json.loads(content)
+        result = _rpc_result(content, received.get("content-type", ""))
         assert "error" not in result, result
         assert result.get("id") == 1, result
         return result["result"]

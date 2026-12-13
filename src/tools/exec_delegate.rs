@@ -45,7 +45,7 @@ impl AgentTools {
             protocol_parts.push(instr.clone());
         }
         let acceptance_gate_notice = if !read_only && !task.acceptance_commands.is_empty() {
-            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. If any command fails, the task remains Running and will be returned to you with failure details to fix.".to_owned();
+            let notice = "ACCEPTANCE GATE: When you call report_task_done(status=\"completed\"), the gateway will automatically execute acceptance_commands on the server. Wait for the result without repeating the checks in bash or submitting another report. Each command has its own acceptance_timeout_sec limit. If checks fail, follow the returned repair instructions.".to_owned();
             protocol_parts.push(notice.clone());
             Some(notice)
         } else {
@@ -187,11 +187,7 @@ impl AgentTools {
                 )));
             }
             if !task.acceptance_commands.is_empty() {
-                let _operation = tokio::select! {
-                    _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
-                    operation = self.mutation.lock() => operation,
-                };
-                self.check_mutation()?;
+                let _operation = self.begin_mutation(&cancel).await?;
                 let cwd = if let Some(ref dir) = task.acceptance_cwd {
                     Some(crate::shell::resolve_cwd_with_sandbox(
                         &self.sandbox,
@@ -200,10 +196,7 @@ impl AgentTools {
                 } else {
                     None
                 };
-                let timeout_ms = task
-                    .acceptance_timeout_sec
-                    .clamp(1, 600)
-                    .saturating_mul(1000);
+                let timeout_ms = super::acceptance_command_timeout_ms(task.acceptance_timeout_sec);
                 bus.acceptance_started(
                     &args.task_id,
                     task.acceptance_commands.len(),
@@ -454,11 +447,7 @@ impl AgentTools {
         args: BashArgs,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
-        let _operation = tokio::select! {
-            _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
-            operation = self.mutation.lock() => operation,
-        };
-        self.check_mutation()?;
+        let _operation = self.begin_mutation(&cancel).await?;
         let mut result = crate::shell::execute_configured(
             &self.sandbox,
             &args.command,
