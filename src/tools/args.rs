@@ -57,15 +57,30 @@ pub struct EditArgs {
     pub edits: Vec<EditOp>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BashArgs {
-    /// Unrestricted `sh -c` code, not confined to the workspace by the OS.
-    pub command: String,
-    /// Relative working directory, default workspace root.
+    /// Unrestricted `sh -c` code, not confined to the workspace by the OS. Required when starting a command; omit when polling or cancelling `job_id`.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Relative working directory when starting a command, default workspace root.
+    #[serde(default)]
     pub subpath: Option<String>,
-    /// Default 60000; values above 300000 are capped; zero is rejected.
+    /// Total runtime limit in ms when starting a command. Foreground default 60000 (max 300000); background default 600000 (max 3600000); zero is rejected.
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Start as an async background job and return `job_id` if still running after `wait_ms` (use for multi-minute commands or anything over ~45s).
+    #[serde(default)]
+    pub background: bool,
+    /// Existing background `job_id` to short-poll or stop (do not combine with `command`, `subpath`, or `timeout_ms`).
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Short-poll wait in ms before returning a status/output snapshot for a background job (0 for immediate check; default 1000 on start, 15000 on poll; capped at 30000).
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// When true with `job_id`, terminate the background job's entire process group and return its final output.
+    #[serde(default)]
+    pub cancel: bool,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

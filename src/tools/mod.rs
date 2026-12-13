@@ -39,7 +39,7 @@ const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides six tools for a local workspace: read, code_search and git_diff are read-only; write, edit and bash change things. Find code with code_search, then read up to 8 line ranges per call (follow BATCH_READ_TRUNCATION JSON ranges to continue; output defaults to 96 KiB). Change files with edit (exact old_str -> new_str, atomic across files) or write (create or overwrite a whole file); pass the 16-hex sha256 from read as expected_sha256 to reject stale writes. Use git_diff for working-tree, staged or base-ref patches. bash runs `sh -c` as an unrestricted OS shell, not a sandbox and not undoable: avoid secrets in commands (logged locally) and inspect exit_code/timed_out/cancelled and the retained output tail. Prefer short commands and split long checks when possible. Run mutations one at a time. On workspace busy, wait for the active operation to finish before retrying.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides six tools for a local workspace: read, code_search and git_diff are read-only; write, edit and bash change things. Find code with code_search, then read up to 8 line ranges per call (follow BATCH_READ_TRUNCATION JSON ranges to continue; output defaults to 96 KiB). Change files with edit (exact old_str -> new_str, atomic across files) or write (create or overwrite a whole file); pass the 16-hex sha256 from read as expected_sha256 to reject stale writes. Use git_diff for working-tree, staged or base-ref patches. bash runs `sh -c` as an unrestricted OS shell, not a sandbox and not undoable: avoid secrets in commands (logged locally) and inspect exit_code/timed_out/cancelled and the retained output tail. Prefer commands under 45s; for multi-minute commands (cargo test, builds, recordings), start bash with background=true and short-poll bash with job_id (wait_ms<=30000) until running is false, or cancel=true to stop it. Run mutations one at a time. On workspace busy, wait for the active operation to finish before retrying.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " For a delegated task, call get_pending_task to read it and follow its completion instructions.";
 
@@ -94,7 +94,7 @@ pub fn tool_definitions() -> Vec<Tool> {
             ),
             definition::<BashArgs>(
                 "bash",
-                "Execute an unrestricted `sh -c` command (NOT an OS sandbox, not undoable). command required; optional workspace-relative subpath; timeout_ms default 60000, maximum 300000. Prefer commands under 45 seconds because clients may impose their own deadline. UTF-8; the entire process group is terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
+                "Execute an unrestricted `sh -c` command (NOT an OS sandbox, not undoable), or short-poll/cancel an async background job. Foreground: command required; optional workspace-relative subpath; timeout_ms default 60000, maximum 300000. For multi-minute commands or anything that may exceed ~45 seconds (clients impose ~60s per-call deadlines), pass background=true (timeout_ms default 600000, maximum 3600000; wait_ms default 1000, maximum 30000) to receive job_id, then short-poll with {\"job_id\":\"...\",\"wait_ms\":15000} until running is false, or stop with {\"job_id\":\"...\",\"cancel\":true}. Keep polling until a background job finishes before ending your turn. UTF-8; the entire process group is terminated on timeout/cancel/abort. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled (plus job_id/status/running for background jobs). Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
                 false,
             ),
         ]
@@ -276,17 +276,7 @@ impl McpServer {
             "bash" | "get_pending_task" | "report_task_done"
         );
         let timeout_ms = if is_shell {
-            // The process deadline starts after acquiring the mutation lock.
-            // Reserve cleanup time without extending other tools' 20s contract.
-            request
-                .arguments
-                .as_ref()
-                .and_then(|a| a.get("timeout_ms"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(crate::shell::DEFAULT_TIMEOUT_MS)
-                .min(crate::shell::MAX_TIMEOUT_MS)
-                .saturating_add(MUTATION_WAIT_MS)
-                .saturating_add(5_000)
+            bash_guard_timeout_ms(request.arguments.as_ref())
         } else if request.name == "report_task_done" {
             let parsed = request.arguments.clone().and_then(|a| {
                 serde_json::from_value::<ReportTaskDoneArgs>(serde_json::Value::Object(a)).ok()
@@ -307,6 +297,7 @@ impl McpServer {
         } else {
             HARD_TIMEOUT_MS
         };
+        let call_guard = self.guard.clone();
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
                 biased;
@@ -320,12 +311,12 @@ impl McpServer {
                         if is_shell {
                             // Let the supervised process handle cancellation and
                             // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, request, worker_cancel).await;
+                            return dispatch_tool(core, request, worker_cancel, Some(call_guard)).await;
                         }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, worker_cancel.clone()) => output,
+                            output = dispatch_tool(core, request, worker_cancel.clone(), Some(call_guard)) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -419,6 +410,53 @@ fn text_output(output: ToolText) -> ToolOutput {
     ToolOutput { content, is_error }
 }
 
+fn bash_guard_timeout_ms(arguments: Option<&JsonObject>) -> u64 {
+    // The process deadline starts after acquiring the mutation lock.
+    // Background start/poll calls only block for their bounded `wait_ms`,
+    // never for the background job's multi-minute total `timeout_ms`.
+    let Some(args) = arguments else {
+        return crate::shell::DEFAULT_TIMEOUT_MS
+            .saturating_add(MUTATION_WAIT_MS)
+            .saturating_add(5_000);
+    };
+    let has_job_id = args.get("job_id").is_some_and(|v| !v.is_null());
+    let background = args
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let cancel = args
+        .get("cancel")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if has_job_id {
+        let wait_ms = if cancel {
+            0
+        } else {
+            args.get("wait_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(crate::shell::DEFAULT_BACKGROUND_POLL_WAIT_MS)
+                .min(crate::shell::MAX_BACKGROUND_WAIT_MS)
+        };
+        wait_ms.saturating_add(5_000)
+    } else if background {
+        let wait_ms = args
+            .get("wait_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(crate::shell::DEFAULT_BACKGROUND_START_WAIT_MS)
+            .min(crate::shell::MAX_BACKGROUND_WAIT_MS);
+        wait_ms
+            .saturating_add(MUTATION_WAIT_MS)
+            .saturating_add(5_000)
+    } else {
+        args.get("timeout_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(crate::shell::DEFAULT_TIMEOUT_MS)
+            .min(crate::shell::MAX_TIMEOUT_MS)
+            .saturating_add(MUTATION_WAIT_MS)
+            .saturating_add(5_000)
+    }
+}
+
 fn acceptance_command_timeout_ms(seconds: u64) -> u64 {
     seconds
         .max(1)
@@ -442,6 +480,7 @@ async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
     cancel: CancellationToken,
+    guard: Option<ExecutionGuard>,
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
@@ -456,7 +495,10 @@ async fn dispatch_tool(
         "edit" => {
             text_output(core.bounded_mutation_text(core.edit_inner(arguments(args)?, cancel).await))
         }
-        "bash" => ToolOutput::json(core.bash(arguments(args)?, cancel).await),
+        "bash" => ToolOutput::json(
+            core.bash_with_guard(arguments(args)?, cancel, guard.as_ref())
+                .await,
+        ),
         "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
         "report_task_done" => {
             ToolOutput::json(core.report_task_done(arguments(args)?, cancel).await)
@@ -542,8 +584,9 @@ pub struct AgentTools {
     snapshots: SnapshotManager,
     executor: AllowlistExecutor,
     response_bytes: usize,
-    ledger: Mutex<WorkspaceLedger>,
-    mutation: tokio::sync::Mutex<()>,
+    ledger: Arc<Mutex<WorkspaceLedger>>,
+    mutation: Arc<tokio::sync::Mutex<()>>,
+    jobs: exec_delegate::BackgroundJobs,
     task_bus: Option<Arc<TaskBus>>,
     redactor: Arc<Redactor>,
     fence: WriteFence,
@@ -605,8 +648,9 @@ impl AgentTools {
             snapshots,
             response_bytes: executor.max_response_bytes(),
             executor,
-            ledger: Mutex::new(ledger),
-            mutation: tokio::sync::Mutex::new(()),
+            ledger: Arc::new(Mutex::new(ledger)),
+            mutation: Arc::new(tokio::sync::Mutex::new(())),
+            jobs: exec_delegate::BackgroundJobs::default(),
             task_bus: Some(Arc::new(
                 TaskBus::load(root)?
                     .with_unrestricted(unrestricted)
@@ -635,12 +679,41 @@ impl AgentTools {
     pub fn retire(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
+        self.jobs.retire();
+    }
+
+    pub fn has_running_background_job(&self) -> bool {
+        self.jobs.active_job_id().is_some()
+    }
+
+    pub fn cancel_background_jobs(&self) -> usize {
+        self.jobs.cancel_active()
+    }
+
+    pub async fn cancel_and_wait_background_jobs(&self) {
+        self.jobs.cancel_active_and_wait().await;
+    }
+
+    pub async fn shutdown_background_jobs(&self) {
+        self.jobs.shutdown().await;
     }
 
     pub fn recovery_status(&self) -> serde_json::Value {
         match self.snapshots.pending_restore_summaries() {
             Ok(records) => serde_json::json!({"pending": records}),
             Err(error) => serde_json::json!({"error": error.to_string()}),
+        }
+    }
+
+    fn busy_mutation_error(&self) -> ToolError {
+        if let Some(job_id) = self.jobs.active_job_id() {
+            helpers::problem(format!(
+                "workspace busy: background bash job {job_id} is still running. Poll or cancel it with bash(job_id=\"{job_id}\") before starting another mutation."
+            ))
+        } else {
+            helpers::problem(
+                "workspace busy: another mutation is active. This operation did not start. Retry after it finishes.",
+            )
         }
     }
 
@@ -655,7 +728,23 @@ impl AgentTools {
             biased;
             _ = cancel.cancelled() => return Err(helpers::problem("execution was cancelled before starting")),
             result = tokio::time::timeout(wait, self.mutation.lock()) => result.map_err(|_| {
-                helpers::problem("workspace busy: another mutation is active. This operation did not start. Retry after it finishes.")
+                self.busy_mutation_error()
+            })?,
+        };
+        self.check_mutation()?;
+        Ok(guard)
+    }
+
+    async fn begin_mutation_owned(
+        &self,
+        cancel: &CancellationToken,
+    ) -> ToolResult<tokio::sync::OwnedMutexGuard<()>> {
+        let wait = std::time::Duration::from_millis(MUTATION_WAIT_MS);
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(helpers::problem("execution was cancelled before starting")),
+            result = tokio::time::timeout(wait, self.mutation.clone().lock_owned()) => result.map_err(|_| {
+                self.busy_mutation_error()
             })?,
         };
         self.check_mutation()?;

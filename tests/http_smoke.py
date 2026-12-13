@@ -10,6 +10,7 @@ import datetime
 import contextlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -138,17 +139,124 @@ def _verify_modes(exe, log, allowlist, base):
         result = json.loads(reply["result"]["content"][0]["text"])
         assert result["exit_code"] == 0 and result["stdout"].strip() == "ok", result
         assert not result["timed_out"] and not result["cancelled"], result
+
+        # Background bash job: start -> conflict check -> short-poll completion -> cancel -> /abort
+        bg_start = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {
+                "command": "printf 'phase1\\n'; sleep 1.2; printf 'phase2\\n'",
+                "background": True,
+                "wait_ms": 100,
+            }},
+        )
+        assert not bg_start["result"].get("isError", False), bg_start
+        bg_info = json.loads(bg_start["result"]["content"][0]["text"])
+        assert bg_info["running"] is True and bg_info["status"] == "running", bg_info
+        job_id = bg_info["job_id"]
+        assert job_id.startswith("bg_"), job_id
+
+        # Concurrent workspace mutation fails fast with workspace busy while background job runs
+        busy_reply = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "write", "arguments": {"path": "busy.txt", "content": "blocked"}},
+        )
+        assert busy_reply["result"].get("isError") is True, busy_reply
+        assert "workspace busy" in busy_reply["result"]["content"][0]["text"], busy_reply
+
+        # Short-poll until completion with bounded wait_ms
+        bg_done = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {"job_id": job_id, "wait_ms": 5000}},
+        )
+        assert not bg_done["result"].get("isError", False), bg_done
+        done_info = json.loads(bg_done["result"]["content"][0]["text"])
+        assert done_info["running"] is False and done_info["status"] == "completed", done_info
+        assert done_info["exit_code"] == 0 and "phase2" in done_info["stdout"], done_info
+
+        # Background cancel=true terminates process group cleanly
+        bg_cancel_start = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {
+                "command": "sleep 30",
+                "background": True,
+                "wait_ms": 50,
+            }},
+        )
+        cancel_job_id = json.loads(bg_cancel_start["result"]["content"][0]["text"])["job_id"]
+        bg_cancelled = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {"job_id": cancel_job_id, "cancel": True}},
+        )
+        cancelled_info = json.loads(bg_cancelled["result"]["content"][0]["text"])
+        assert cancelled_info["running"] is False and cancelled_info["cancelled"] is True, cancelled_info
+
+        # POST /abort also terminates a running background bash job
+        bg_abort_start = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {
+                "command": "sleep 30",
+                "background": True,
+                "wait_ms": 50,
+            }},
+        )
+        abort_job_id = json.loads(bg_abort_start["result"]["content"][0]["text"])["job_id"]
+        abort_conn = http.client.HTTPConnection("127.0.0.1", default_port, timeout=5)
+        try:
+            abort_conn.request("POST", "/abort")
+            abort_resp = abort_conn.getresponse()
+            abort_body = json.loads(abort_resp.read())
+            assert abort_resp.status == 200 and abort_body["cancelled"] >= 1, abort_body
+        finally:
+            abort_conn.close()
+        aborted_poll = _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {"job_id": abort_job_id, "wait_ms": 2000}},
+        )
+        aborted_info = json.loads(aborted_poll["result"]["content"][0]["text"])
+        assert aborted_info["running"] is False and aborted_info["cancelled"] is True, aborted_info
+
         reply = _rpc_port(
             default_port, key, "tools/call",
             {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
         )
         assert "error" in reply, reply
+
+        # Server shutdown (SIGTERM) terminates an active background bash job's descendant process group
+        shutdown_pid_file = default_root / "shutdown.pid"
+        _rpc_port(
+            default_port, key, "tools/call",
+            {"name": "bash", "arguments": {
+                "command": "sleep 30 & echo $! > shutdown.pid; wait",
+                "background": True,
+                "wait_ms": 50,
+            }},
+        )
+        pid_deadline = time.monotonic() + 3
+        while not shutdown_pid_file.is_file() or not shutdown_pid_file.read_text(encoding="ascii").strip():
+            assert time.monotonic() < pid_deadline, "shutdown.pid was not created"
+            time.sleep(0.02)
+        descendant_pid = int(shutdown_pid_file.read_text(encoding="ascii").strip())
+        process.terminate()
+        process.wait(timeout=5)
+        exited = False
+        kill_deadline = time.monotonic() + 3
+        while time.monotonic() < kill_deadline:
+            try:
+                os.kill(descendant_pid, 0)
+            except ProcessLookupError:
+                exited = True
+                break
+            time.sleep(0.02)
+        assert exited, f"descendant pid {descendant_pid} survived server SIGTERM shutdown"
+
         log(
-            "default spawn: tools=8; received SSE keepalive and final bash result; "
+            "default spawn: tools=8; received SSE keepalive, foreground/background bash "
+            "(poll, busy-fence, cancel, /abort, SIGTERM shutdown) verified; "
             f"removed shell_exec rejected code={reply['error'].get('code')}"
         )
     finally:
-        process.kill()
+        if process.poll() is None:
+            process.kill()
         process.wait()
 
 

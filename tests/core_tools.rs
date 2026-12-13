@@ -72,9 +72,9 @@ async fn manifest_has_eight_tools_and_bash_runs_by_default() {
     let output = tools
         .bash(
             BashArgs {
-                command: "echo bash-ran > ran.txt".into(),
-                subpath: None,
+                command: Some("echo bash-ran > ran.txt".into()),
                 timeout_ms: Some(30_000),
+                ..Default::default()
             },
             CancellationToken::new(),
         )

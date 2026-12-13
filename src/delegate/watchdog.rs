@@ -9,7 +9,7 @@ use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
     AutoApproval, DomError, DomSelectors, PageProbe, SentinelDone, approve_visible_card,
     attach_files, ensure_ui_mode, ensure_web_model_candidates, extract_nonce_result,
-    parse_sentinel, probe_unblocked_page, read_last_reply, send_follow_up, send_prompt,
+    parse_sentinel, probe_page_with_reply, probe_unblocked_page, send_follow_up, send_prompt,
     ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
@@ -42,6 +42,7 @@ use super::{
 };
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+const DEFAULT_NUDGE_TIMEOUT_SEC: u64 = 30;
 /// Consecutive auto-approvals without one card-free probe in between. Gemini needs several
 /// seconds of generation between tool calls, so a card that survives this many clicks is stuck.
 const MAX_UNCLEARED_AUTO_APPROVALS: u8 = 3;
@@ -52,9 +53,21 @@ pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
         .clamp(1, 300)
 }
 
+fn parse_nudge_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_NUDGE_TIMEOUT_SEC)
+        .clamp(1, 120)
+}
+
 fn resolve_ready_timeout() -> Duration {
     Duration::from_secs(parse_ready_timeout_secs(
         std::env::var("WEBGEMCLI_READY_TIMEOUT_SEC").ok().as_deref(),
+    ))
+}
+
+fn resolve_nudge_timeout() -> Duration {
+    Duration::from_secs(parse_nudge_timeout_secs(
+        std::env::var("WEBGEMCLI_NUDGE_TIMEOUT_SEC").ok().as_deref(),
     ))
 }
 
@@ -148,11 +161,22 @@ impl DelegatePage<'_> {
         }
     }
 
-    async fn capture_reply(&self, fallback: &str) -> String {
-        match read_last_reply(&self.cdp, self.selectors).await {
-            Ok(reply) if !reply.is_empty() => reply,
+    async fn capture_reply_after(&self, baseline_replies: usize, fallback: &str) -> String {
+        match probe_page_with_reply(&self.cdp, self.selectors).await {
+            Ok((probe, reply)) if probe.reply_count > baseline_replies && !reply.is_empty() => {
+                reply
+            }
             _ => fallback.to_owned(),
         }
+    }
+
+    fn app_name(&self) -> &str {
+        resolve_app_name(self.opts.mention.as_deref())
+    }
+
+    fn claim_retry_prompt(&self, read_only: bool) -> String {
+        let prompt = build_claim_retry_prompt(self.app_name(), self.task_id, read_only);
+        self.redactor.redact(TextKind::Source, &prompt)
     }
 
     async fn cdp_monitor_error(&self, err: DomError) -> DelegateError {
@@ -212,6 +236,7 @@ impl DelegatePage<'_> {
         &self,
         envelope: Option<&TaskEnvelope>,
         block: HumanBlock,
+        baseline_replies: usize,
         reply_preview: &str,
     ) -> DelegateReport {
         if let HumanBlock::RateLimited(retry) = block {
@@ -238,7 +263,10 @@ impl DelegatePage<'_> {
             let mut report = build_final_report(
                 &self.report_context(envelope),
                 TaskStatus::RateLimited,
-                Some(self.capture_reply(reply_preview).await),
+                Some(
+                    self.capture_reply_after(baseline_replies, reply_preview)
+                        .await,
+                ),
                 Some(reason.into()),
             );
             report.retry_after_sec = Some(retry);
@@ -264,9 +292,52 @@ impl DelegatePage<'_> {
                     ..FinalizeRemoteInput::new(TaskStatus::NeedsHuman, reason)
                 }
             ),
-            self.capture_reply(reply_preview),
+            self.capture_reply_after(baseline_replies, reply_preview),
         );
         build_human_report(&self.report_context(envelope), reason, reply)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_watchdog_nudge(
+        &mut self,
+        nudge: &str,
+        envelope: Option<&TaskEnvelope>,
+        baseline_replies: usize,
+        saved_partial_reply: Option<&str>,
+        probe: &PageProbe,
+        uncleared_approvals: &mut u8,
+        session: &mut DelegateSession,
+        last_saved_url: &mut String,
+    ) -> FollowUpOutcome {
+        match send_prompt(&self.cdp, self.selectors, None, nudge).await {
+            Ok(()) => FollowUpOutcome::Sent,
+            Err(DomError::ApprovalRequired {
+                url,
+                last_reply_preview,
+            }) => {
+                self.observe_chat_url(&url, session, last_saved_url);
+                // The reminder is not retried: Gemini resumes work after the approval.
+                if self.try_auto_approve(uncleared_approvals).await {
+                    return FollowUpOutcome::ApprovedRetry;
+                }
+                let preview = if probe.reply_count > baseline_replies {
+                    last_reply_preview.as_str()
+                } else {
+                    ""
+                };
+                let fallback = available_reply(preview, saved_partial_reply);
+                FollowUpOutcome::Human(Box::new(
+                    self.finish_human(
+                        envelope,
+                        HumanBlock::ApprovalCard,
+                        baseline_replies,
+                        fallback,
+                    )
+                    .await,
+                ))
+            }
+            Err(_) => FollowUpOutcome::SendFailed,
+        }
     }
 
     /// Claims undelivered steering for the chat channel and types it into the
@@ -734,7 +805,7 @@ async fn run_session(input: SessionInput<'_>) -> Result<DelegateReport, Delegate
                 if !url.is_empty() {
                     page.current_url = url;
                 }
-                let report = page.finish_human(None, block, &last_reply_preview).await;
+                let report = page.finish_human(None, block, 0, &last_reply_preview).await;
                 if matches!(block, HumanBlock::ApprovalCard)
                     && opts.persist_session
                     && is_specific_gemini_chat_url(&page.current_url)
@@ -954,12 +1025,7 @@ impl DelegatePage<'_> {
         };
         // Name the tools after the Gemini app the user registered (--mention), not a fixed brand:
         // Gemini abandons the task when told to use a toolset name it cannot see.
-        let app = opts
-            .mention
-            .as_deref()
-            .map(|m| m.trim().trim_start_matches('@'))
-            .filter(|m| !m.is_empty())
-            .unwrap_or("webgemcli");
+        let app = resolve_app_name(opts.mention.as_deref());
         let mut trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
             format!(
                 "Please call {app} tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
@@ -1081,8 +1147,56 @@ impl ReplyStability {
         self.last_idle_sample_at = None;
     }
 
-    fn last_preview(&self) -> &str {
-        self.previous.as_ref().map_or("", |(_, _, _, text)| text)
+    fn reset_for_new_turn(&mut self) {
+        self.previous = None;
+        self.reset_idle();
+    }
+
+    fn last_preview_after(&self, baseline_replies: usize) -> &str {
+        match &self.previous {
+            Some((count, _, _, text)) if *count > baseline_replies => text.as_str(),
+            _ => "",
+        }
+    }
+}
+
+enum FollowUpOutcome {
+    Sent,
+    ApprovedRetry,
+    Human(Box<DelegateReport>),
+    SendFailed,
+}
+
+fn resolve_app_name(mention: Option<&str>) -> &str {
+    mention
+        .map(|m| m.trim().trim_start_matches('@'))
+        .filter(|m| !m.is_empty())
+        .unwrap_or("webgemcli")
+}
+
+fn build_claim_retry_prompt(app: &str, task_id: &str, read_only: bool) -> String {
+    if read_only {
+        format!(
+            "The {app} MCP tools are available in this chat. Please call `get_pending_task` with task_id=\"{task_id}\" now to read the specification, use only read-only tools, and wrap your result with the nonce delimiters from the task instructions."
+        )
+    } else {
+        format!(
+            "The {app} MCP tools are available in this chat. Please call `get_pending_task` with task_id=\"{task_id}\" now to read the specification, complete the task, and call `report_task_done` when finished."
+        )
+    }
+}
+
+fn task_is_unclaimed(envelope: Option<&TaskEnvelope>) -> bool {
+    envelope.is_some_and(|env| {
+        env.task.status == TaskStatus::Pending && env.mcp_heartbeat.total_calls_for_task == 0
+    })
+}
+
+fn fresh_preview(probe: &PageProbe, baseline_replies: usize) -> &str {
+    if probe.reply_count > baseline_replies {
+        &probe.last_reply_preview
+    } else {
+        ""
     }
 }
 
@@ -1154,11 +1268,14 @@ async fn watchdog_loop(
     last_saved_url: &mut String,
 ) -> Result<DelegateReport, DelegateError> {
     let timeout = page.opts.timeout_sec.max(5);
+    let nudge_timeout = resolve_nudge_timeout();
     let mut deadline =
         AcceptanceDeadline::new(Instant::now(), crate::runtime_state::unix_now(), timeout);
     let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
+    let mut claim_retry_sent = false;
+    let mut completion_nudge_sent = false;
     let mut nudge_deadline: Option<Instant> = None;
     let mut last_envelope: Option<TaskEnvelope> = None;
     let mut uncleared_approvals: u8 = 0;
@@ -1198,10 +1315,17 @@ async fn watchdog_loop(
                     stability.reset_idle();
                     continue;
                 }
-                let fallback =
-                    available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
+                let fallback = available_reply(
+                    fresh_preview(&probe, baseline_replies),
+                    saved_partial_reply.as_deref(),
+                );
                 return Ok(page
-                    .finish_human(last_envelope.as_ref(), HumanBlock::ApprovalCard, fallback)
+                    .finish_human(
+                        last_envelope.as_ref(),
+                        HumanBlock::ApprovalCard,
+                        baseline_replies,
+                        fallback,
+                    )
                     .await);
             }
         };
@@ -1220,10 +1344,15 @@ async fn watchdog_loop(
             let reply = if has_partial_output(status) {
                 let preview = probe_res
                     .as_ref()
-                    .map_or(stability.last_preview(), |p| &p.value.last_reply_preview);
+                    .map_or(stability.last_preview_after(baseline_replies), |p| {
+                        fresh_preview(&p.value, baseline_replies)
+                    });
                 Some(
-                    page.capture_reply(available_reply(preview, saved_partial_reply.as_deref()))
-                        .await,
+                    page.capture_reply_after(
+                        baseline_replies,
+                        available_reply(preview, saved_partial_reply.as_deref()),
+                    )
+                    .await,
                 )
             } else {
                 None
@@ -1248,8 +1377,10 @@ async fn watchdog_loop(
             page.refresh_chat_url(session, last_saved_url).await;
             let reason = "Delegation exceeded its execution or bounded acceptance deadline";
             let blockers = [reason.to_owned()];
-            let fallback =
-                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
+            let fallback = available_reply(
+                stability.last_preview_after(baseline_replies),
+                saved_partial_reply.as_deref(),
+            );
             let (_, reply) = tokio::join!(
                 finalize_remote(
                     page.opts.port,
@@ -1260,7 +1391,7 @@ async fn watchdog_loop(
                         ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
                     }
                 ),
-                page.capture_reply(fallback),
+                page.capture_reply_after(baseline_replies, fallback),
             );
             return Ok(build_final_report(
                 &page.report_context(last_envelope.as_ref()),
@@ -1282,7 +1413,10 @@ async fn watchdog_loop(
             uncleared_approvals = 0;
         }
         let envelope = last_envelope.as_ref();
-        let fallback = available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
+        let fallback = available_reply(
+            fresh_preview(&probe, baseline_replies),
+            saved_partial_reply.as_deref(),
+        );
         if let Some(block) = HumanBlock::from_probe(&probe) {
             if matches!(block, HumanBlock::ApprovalCard)
                 && page.try_auto_approve(&mut uncleared_approvals).await
@@ -1293,19 +1427,34 @@ async fn watchdog_loop(
             if probe.web_model.is_some() {
                 page.web_meta.web_model = probe.web_model.clone();
             }
-            return Ok(page.finish_human(envelope, block, fallback).await);
+            return Ok(page
+                .finish_human(envelope, block, baseline_replies, fallback)
+                .await);
         }
 
         let heartbeat_active = envelope.is_some_and(|env| {
             env.mcp_heartbeat.in_flight_calls > 0
                 || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
         });
+        if (probe.generating || heartbeat_active)
+            && let Some(d) = nudge_deadline.as_mut()
+        {
+            *d = (*d).max(Instant::now() + nudge_timeout);
+        }
         let has_new_reply =
             probe.reply_count > baseline_replies && (read_only || probe.last_reply_len > 0);
         if !stability.observe(&probe, has_new_reply, heartbeat_active) {
+            if !probe.generating
+                && !heartbeat_active
+                && nudge_deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_with_fallback(&page, envelope, baseline_replies, fallback).await);
+            }
             sleep_remainder(iter_started, Duration::from_millis(500)).await;
             continue;
         }
+        nudge_deadline = None;
 
         // Steering channel B: Gemini stopped generating with messages still
         // queued, so no tool result can carry them. Type them into the chat.
@@ -1314,9 +1463,9 @@ async fn watchdog_loop(
                 Ok(true) => {
                     // Same reset as the follow-up nudge: wait for a new reply.
                     baseline_replies = probe.reply_count;
-                    stability.reset_idle();
+                    stability.reset_for_new_turn();
                     if let Some(deadline) = nudge_deadline.as_mut() {
-                        *deadline = (*deadline).max(Instant::now() + Duration::from_secs(30));
+                        *deadline = (*deadline).max(Instant::now() + nudge_timeout);
                     }
                     continue;
                 }
@@ -1330,13 +1479,69 @@ async fn watchdog_loop(
                         stability.reset_idle();
                         continue;
                     }
-                    let fallback =
-                        available_reply(&last_reply_preview, saved_partial_reply.as_deref());
+                    let preview = if probe.reply_count > baseline_replies {
+                        last_reply_preview.as_str()
+                    } else {
+                        ""
+                    };
+                    let fallback = available_reply(preview, saved_partial_reply.as_deref());
                     return Ok(page
-                        .finish_human(last_envelope.as_ref(), HumanBlock::ApprovalCard, fallback)
+                        .finish_human(
+                            last_envelope.as_ref(),
+                            HumanBlock::ApprovalCard,
+                            baseline_replies,
+                            fallback,
+                        )
                         .await);
                 }
                 Err(_) => {}
+            }
+        }
+
+        // Dedicated Turn #1 retry when Gemini stops without claiming the task
+        // (0 tool calls recorded, e.g. transient "tools not available"). Does not
+        // consume `completion_nudge_sent` (`report_task_done` nudge).
+        if task_is_unclaimed(envelope) {
+            if page.opts.nudge_once && !claim_retry_sent {
+                claim_retry_sent = true;
+                let retry = page.claim_retry_prompt(read_only);
+                match page
+                    .send_watchdog_nudge(
+                        &retry,
+                        envelope,
+                        baseline_replies,
+                        saved_partial_reply.as_deref(),
+                        &probe,
+                        &mut uncleared_approvals,
+                        session,
+                        last_saved_url,
+                    )
+                    .await
+                {
+                    FollowUpOutcome::Sent => {
+                        baseline_replies = probe.reply_count;
+                        stability.reset_for_new_turn();
+                        nudge_deadline = Some(Instant::now() + nudge_timeout);
+                        continue;
+                    }
+                    FollowUpOutcome::ApprovedRetry => {
+                        stability.reset_idle();
+                        continue;
+                    }
+                    FollowUpOutcome::Human(report) => return Ok(*report),
+                    FollowUpOutcome::SendFailed => {
+                        baseline_replies = probe.reply_count;
+                        stability.reset_for_new_turn();
+                        page.refresh_chat_url(session, last_saved_url).await;
+                        return Ok(
+                            finish_with_fallback(&page, envelope, baseline_replies, "").await
+                        );
+                    }
+                }
+            }
+            if !read_only {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_with_fallback(&page, envelope, baseline_replies, fallback).await);
             }
         }
 
@@ -1364,8 +1569,15 @@ async fn watchdog_loop(
                     stability.reset_idle();
                     continue;
                 }
-                let fallback = available_reply(&reply, saved_partial_reply.as_deref());
-                return Ok(page.finish_human(envelope, block, fallback).await);
+                let fresh_reply = if latest.reply_count > baseline_replies {
+                    reply.as_str()
+                } else {
+                    ""
+                };
+                let fallback = available_reply(fresh_reply, saved_partial_reply.as_deref());
+                return Ok(page
+                    .finish_human(envelope, block, baseline_replies, fallback)
+                    .await);
             }
             if !stability.observe(&latest, latest.reply_count > baseline_replies, false) {
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
@@ -1417,7 +1629,7 @@ async fn watchdog_loop(
                 Ok(()) => {
                     saved_partial_reply = Some(reply);
                     baseline_replies = latest.reply_count;
-                    stability.reset_idle();
+                    stability.reset_for_new_turn();
                 }
                 Err(DomError::ApprovalRequired {
                     url,
@@ -1430,12 +1642,17 @@ async fn watchdog_loop(
                     }
                     let fallback = available_reply(&last_reply_preview, Some(reply.as_str()));
                     return Ok(page
-                        .finish_human(envelope, HumanBlock::ApprovalCard, fallback)
+                        .finish_human(
+                            envelope,
+                            HumanBlock::ApprovalCard,
+                            baseline_replies,
+                            fallback,
+                        )
                         .await);
                 }
                 Err(_) => {
                     let warning = "Gemini Web reply lacks a valid nonce-delimited result and the follow-up could not be confirmed.";
-                    let latest_reply = page.capture_reply(&reply).await;
+                    let latest_reply = page.capture_reply_after(baseline_replies, &reply).await;
                     return Ok(finish_nonce_report(
                         &page,
                         envelope,
@@ -1449,35 +1666,47 @@ async fn watchdog_loop(
             continue;
         }
 
-        if page.opts.nudge_once && nudge_deadline.is_none() {
-            stability.reset_idle();
-            nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
+        if page.opts.nudge_once && !completion_nudge_sent {
+            completion_nudge_sent = true;
             let nudge = format!(
                 "Please call report_task_done for task_id=\"{}\" now.",
                 page.task_id
             );
-            if let Err(DomError::ApprovalRequired {
-                url,
-                last_reply_preview,
-            }) = send_prompt(&page.cdp, page.selectors, None, &nudge).await
+            match page
+                .send_watchdog_nudge(
+                    &nudge,
+                    envelope,
+                    baseline_replies,
+                    saved_partial_reply.as_deref(),
+                    &probe,
+                    &mut uncleared_approvals,
+                    session,
+                    last_saved_url,
+                )
+                .await
             {
-                page.observe_chat_url(&url, session, last_saved_url);
-                // The reminder is not retried: Gemini resumes work after the approval.
-                if page.try_auto_approve(&mut uncleared_approvals).await {
+                FollowUpOutcome::Sent => {
+                    baseline_replies = probe.reply_count;
+                    stability.reset_for_new_turn();
+                    nudge_deadline = Some(Instant::now() + nudge_timeout);
                     continue;
                 }
-                return Ok(page
-                    .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
-                    .await);
+                FollowUpOutcome::ApprovedRetry => {
+                    stability.reset_idle();
+                    continue;
+                }
+                FollowUpOutcome::Human(report) => return Ok(*report),
+                FollowUpOutcome::SendFailed => {
+                    baseline_replies = probe.reply_count;
+                    stability.reset_for_new_turn();
+                    page.refresh_chat_url(session, last_saved_url).await;
+                    return Ok(finish_with_fallback(&page, envelope, baseline_replies, "").await);
+                }
             }
-            continue;
         }
 
-        if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
-            page.refresh_chat_url(session, last_saved_url).await;
-            return Ok(finish_with_fallback(&page, envelope, fallback).await);
-        }
-        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+        page.refresh_chat_url(session, last_saved_url).await;
+        return Ok(finish_with_fallback(&page, envelope, baseline_replies, fallback).await);
     }
 }
 
@@ -1629,9 +1858,15 @@ async fn finish_with_sentinel(
 async fn finish_with_fallback(
     page: &DelegatePage<'_>,
     envelope: Option<&TaskEnvelope>,
+    baseline_replies: usize,
     reply_preview: &str,
 ) -> DelegateReport {
-    let reply = read_last_reply(&page.cdp, page.selectors).await.ok();
+    let reply = match probe_page_with_reply(&page.cdp, page.selectors).await {
+        Ok((probe, text)) if probe.reply_count > baseline_replies && !text.trim().is_empty() => {
+            Some(text)
+        }
+        _ => None,
+    };
     let git_stat = page
         .workspace_root
         .map(compute_git_diff_stat)
@@ -1661,12 +1896,9 @@ async fn finish_with_fallback(
         FinalizeRemoteInput::new(status, fallback_summary),
     )
     .await;
-    build_final_report(
-        &page.report_context(envelope),
-        status,
-        Some(reply.unwrap_or_else(|| reply_preview.to_owned())),
-        None,
-    )
+    let excerpt =
+        reply.or_else(|| (!reply_preview.trim().is_empty()).then(|| reply_preview.to_owned()));
+    build_final_report(&page.report_context(envelope), status, excerpt, None)
 }
 
 #[cfg(test)]
@@ -1850,5 +2082,75 @@ mod tests {
         }
         assert!(!desktop_notify_disabled(Some("0")));
         assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn unclaimed_detection_and_claim_retry_prompt_separate_turn1_from_completion() {
+        use super::{
+            TaskEnvelope, TaskStatus, build_claim_retry_prompt, fresh_preview,
+            parse_nudge_timeout_secs, resolve_app_name, task_is_unclaimed,
+        };
+
+        assert_eq!(resolve_app_name(Some(" @CustomApp ")), "CustomApp");
+        assert_eq!(resolve_app_name(Some("@")), "webgemcli");
+        assert_eq!(resolve_app_name(None), "webgemcli");
+        assert_eq!(parse_nudge_timeout_secs(None), 30);
+        assert_eq!(parse_nudge_timeout_secs(Some("0")), 1);
+        assert_eq!(parse_nudge_timeout_secs(Some("5")), 5);
+        assert_eq!(parse_nudge_timeout_secs(Some("999")), 120);
+
+        let write_retry = build_claim_retry_prompt("CustomApp", "task_123", false);
+        assert!(write_retry.contains("CustomApp"));
+        assert!(write_retry.contains("get_pending_task"));
+        assert!(write_retry.contains("task_id=\"task_123\""));
+        assert!(!write_retry.starts_with("Please call report_task_done"));
+
+        let ro_retry = build_claim_retry_prompt("CustomApp", "task_ro", true);
+        assert!(ro_retry.contains("get_pending_task"));
+        assert!(ro_retry.contains("nonce delimiters"));
+        assert!(!ro_retry.contains("report_task_done"));
+
+        assert!(!task_is_unclaimed(None));
+        let mut env: TaskEnvelope = serde_json::from_value(serde_json::json!({
+            "task": {
+                "task_id": "task_123",
+                "mode": "new",
+                "status": "pending",
+                "prompt": "do work",
+                "created_at": "t0",
+                "updated_at": "t0"
+            },
+            "mcp_heartbeat": {
+                "in_flight_calls": 0,
+                "total_calls_for_task": 0,
+                "recent_tools": []
+            },
+            "seq": 1
+        }))
+        .unwrap();
+        assert!(task_is_unclaimed(Some(&env)));
+
+        env.mcp_heartbeat.total_calls_for_task = 1;
+        assert!(!task_is_unclaimed(Some(&env)));
+
+        env.mcp_heartbeat.total_calls_for_task = 0;
+        env.task.status = TaskStatus::Claimed;
+        assert!(!task_is_unclaimed(Some(&env)));
+
+        let probe = PageProbe {
+            reply_count: 1,
+            last_reply_len: 12,
+            last_reply_preview: "stale turn 1".into(),
+            ..Default::default()
+        };
+        assert_eq!(fresh_preview(&probe, 0), "stale turn 1");
+        assert_eq!(fresh_preview(&probe, 1), "");
+
+        let mut stability = ReplyStability::default();
+        let _ = stability.observe(&probe, true, false);
+        assert_eq!(stability.last_preview_after(0), "stale turn 1");
+        assert_eq!(stability.last_preview_after(1), "");
+        stability.reset_for_new_turn();
+        assert_eq!(stability.last_preview_after(0), "");
     }
 }

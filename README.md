@@ -146,9 +146,9 @@ Gemini asks before running tools that are not marked read-only (`write`, `edit`,
 
 ## Tools
 
-The stateless Streamable HTTP endpoint uses SSE for POST replies and sends a keepalive comment every 10 seconds while idle. Clients should accept both `application/json` and `text/event-stream`, ignore SSE comments and wait for the matching JSON-RPC response. Keepalives cannot extend a client's fixed deadline. Prefer short shell commands and let `report_task_done` run the configured acceptance checks once.
+The stateless Streamable HTTP endpoint uses SSE for POST replies and sends a keepalive comment every 10 seconds while idle. Clients should accept both `application/json` and `text/event-stream`, ignore SSE comments and wait for the matching JSON-RPC response. Keepalives cannot extend a client's fixed per-call deadline (~60 s in Gemini Web): run short shell commands directly, start multi-minute commands (`cargo test`, builds, recordings) in `bash` with `background: true` and short-poll `job_id` (`wait_ms` ≤ 30 s) until `running` is `false`, or let `report_task_done` run the configured acceptance checks once.
 
-`bash`, acceptance checks, `write` and `edit` run one at a time. If the workspace stays busy for 500 ms, the waiting operation returns a busy error without starting. Retry after the active operation finishes. Read-only tools including `git_diff` remain available and may see changes in progress.
+`bash` (including an active background job), acceptance checks, `write` and `edit` run one at a time. If the workspace stays busy for 500 ms, the waiting operation returns a busy error without starting. Retry after the active operation finishes (or poll/cancel the active background `job_id`). Read-only tools including `git_diff` remain available and may see changes in progress.
 
 | Tool | Hint | Behavior |
 |---|---|---|
@@ -157,7 +157,7 @@ The stateless Streamable HTTP endpoint uses SSE for POST replies and sends a kee
 | `git_diff` | read-only | `paths`, `staged`, `base_ref`, `context_lines`, `max_bytes`; no external diff or textconv; reports truncation and untracked files; adds a Rust `[SYMBOL SUMMARY]` (`+ - ~ !`). |
 | `write` | destructive | Creates or replaces a whole file atomically; optional `expected_sha256`. |
 | `edit` | destructive | Exact `old_str` → `new_str` replacements that must match `expect` times (default 1); all edits in all files apply together or not at all; optional per-edit `expected_sha256`. |
-| `bash` | destructive | `sh -c` with `subpath`, 60 s default / 300 s max timeout, process-tree kill, 8 KiB head + 56 KiB tail per stream. **Not a sandbox, not undoable, not fenced.** The last 10 commands are logged in `.mcp-trash/state.json`; keep secrets out of commands. |
+| `bash` | destructive | `sh -c` with `subpath`; foreground 60 s default / 300 s max timeout, or async `background: true` (600 s default / 3600 s max) returning `job_id` for bounded short-polls (`job_id`, `wait_ms` ≤ 30 s) and `cancel: true`; process-group kill on timeout/cancel/`/abort`/shutdown/workspace retirement; 8 KiB head + 56 KiB tail per stream. **Not a sandbox, not undoable, not fenced.** The last 10 commands are logged in `.mcp-trash/state.json`; keep secrets out of commands. |
 | `get_pending_task` | read-only | Returns the pending delegated task. |
 | `report_task_done` | idempotent | Submits summary, changed files, verification and blockers; wakes `delegate`. |
 

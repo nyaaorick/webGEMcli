@@ -56,9 +56,9 @@ async fn legacy_interrupted_restore_blocks_mutation_until_its_journal_is_resolve
     let shell = tools
         .bash(
             BashArgs {
-                command: "echo unexpected > marker.txt".into(),
-                subpath: None,
+                command: Some("echo unexpected > marker.txt".into()),
                 timeout_ms: Some(1000),
+                ..Default::default()
             },
             CancellationToken::new(),
         )

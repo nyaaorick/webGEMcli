@@ -98,9 +98,8 @@ mod mcp_tests {
             let shell_err = core
                 .bash(
                     BashArgs {
-                        command: "echo should_not_run > ran.txt".into(),
-                        subpath: None,
-                        timeout_ms: None,
+                        command: Some("echo should_not_run > ran.txt".into()),
+                        ..Default::default()
                     },
                     cancel.clone(),
                 )
@@ -525,5 +524,417 @@ mod mcp_tests {
             !instr.contains(&raw),
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
         );
+    }
+
+    async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(path).await
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("child pid file was not written in time")
+    }
+
+    async fn assert_pid_exited(pid: u32) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await
+                    && stat
+                        .rsplit_once(')')
+                        .is_some_and(|(_, rest)| rest.starts_with(" Z"))
+                {
+                    break;
+                }
+                if unsafe { libc::kill(pid as i32, 0) } == -1 {
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ESRCH)
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("descendant process survived termination");
+    }
+
+    #[tokio::test]
+    async fn background_bash_polls_redacts_bounds_output_records_ledger_and_fences_mutations() {
+        use crate::state::WorkspaceLedger;
+        use crate::tools::BashArgs;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("readme.txt"), "readable while bg job runs\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let gateway_key = "k".repeat(43);
+        let secret_tok = format!("ghp_{}", "s".repeat(36));
+        let core = AgentTools::new(&root, allowlist)
+            .unwrap()
+            .with_redaction(false, Some(&gateway_key))
+            .unwrap();
+        let server = McpServer::new(core, ExecutionGuard::new());
+        let bus = server.task_bus().unwrap();
+        let task = bus
+            .submit_task(
+                serde_json::from_value(serde_json::json!({
+                    "prompt": "Run background build"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+
+        let call_bash = |args: serde_json::Value| {
+            let srv = server.clone();
+            async move {
+                let req = CallToolRequestParams::new("bash")
+                    .with_arguments(args.as_object().unwrap().clone());
+                let res = srv
+                    .guarded_call(req, CancellationToken::new())
+                    .await
+                    .unwrap();
+                let wire = serde_json::to_value(ServerResult::from(res)).unwrap();
+                let text = wire["content"][0]["text"].as_str().unwrap().to_owned();
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                (wire["isError"].as_bool().unwrap_or(false), body, text)
+            }
+        };
+
+        // Invalid argument combinations are rejected cleanly without starting jobs.
+        for bad in [
+            serde_json::json!({"cancel": true}),
+            serde_json::json!({"command": "echo hi", "wait_ms": 100}),
+            serde_json::json!({"command": "echo hi", "job_id": "bg_123"}),
+            serde_json::json!({"job_id": "bg_123", "timeout_ms": 1000}),
+            serde_json::json!({"job_id": "bg_missing"}),
+        ] {
+            let (is_err, body, _) = call_bash(bad.clone()).await;
+            assert!(is_err && body["error"].is_string(), "{bad} -> {body}");
+        }
+
+        // Start a background job with secrets within the 64 KiB redaction budget, sleeping ~650ms.
+        let cmd = format!(
+            "printf 'HEAD %s %s\\n' '{gateway_key}' '{secret_tok}'; printf 'READY\\n' > ready.flag; sleep 0.7; printf 'TAIL_DONE %s\\n' '{secret_tok}'"
+        );
+        let (is_err, started, raw_started) = call_bash(serde_json::json!({
+            "command": cmd,
+            "background": true,
+            "wait_ms": 50
+        }))
+        .await;
+        assert!(!is_err, "{started}");
+        assert_eq!(started["running"], true, "{started}");
+        assert_eq!(started["status"], "running", "{started}");
+        let job_id = started["job_id"].as_str().unwrap().to_owned();
+        assert!(job_id.starts_with("bg_"), "{job_id}");
+        assert!(!raw_started.contains(&gateway_key));
+        assert!(!raw_started.contains(&secret_tok));
+
+        // Wait until ready.flag exists so early output is buffered while job still sleeps.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.join("ready.flag").exists() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Snapshot poll with wait_ms=0 shows running redacted output.
+        let (is_err, mid, raw_mid) = call_bash(serde_json::json!({
+            "job_id": job_id,
+            "wait_ms": 0
+        }))
+        .await;
+        assert!(!is_err, "{mid}");
+        assert_eq!(mid["running"], true, "{mid}");
+        assert!(
+            mid["stdout"].as_str().unwrap().contains("HEAD [REDACTED:"),
+            "{mid}"
+        );
+        assert!(!raw_mid.contains(&gateway_key));
+        assert!(!raw_mid.contains(&secret_tok));
+
+        // Competing mutations and task completion fail fast with workspace busy naming job_id.
+        let write_busy = server
+            .guarded_call(write_request("blocked.txt"), CancellationToken::new())
+            .await
+            .unwrap();
+        let write_wire = serde_json::to_value(ServerResult::from(write_busy)).unwrap();
+        assert_eq!(write_wire["isError"], true);
+        let busy_msg = write_wire["content"][0]["text"].as_str().unwrap();
+        assert!(
+            busy_msg.contains("workspace busy") && busy_msg.contains(&job_id),
+            "{busy_msg}"
+        );
+
+        let report_busy = server
+            .guarded_call(
+                CallToolRequestParams::new("report_task_done").with_arguments(
+                    serde_json::json!({
+                        "task_id": task.task_id,
+                        "status": "completed",
+                        "summary": "premature"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let report_wire = serde_json::to_value(ServerResult::from(report_busy)).unwrap();
+        assert_eq!(report_wire["isError"], true, "{report_wire}");
+        assert!(
+            report_wire["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&job_id),
+            "{report_wire}"
+        );
+
+        // Read-only tools stay responsive while the background job holds the mutation lock.
+        let read_out = server.core().code_search(CodeSearchArgs {
+            pattern: "readable".into(),
+            subpath: None,
+            glob: None,
+            context: Some(0),
+            max_hits: Some(1),
+        });
+        assert!(
+            read_out.contains("readable while bg job runs"),
+            "{read_out}"
+        );
+
+        // Bounded poll wakes immediately when the job finishes.
+        let (is_err, done, raw_done) = call_bash(serde_json::json!({
+            "job_id": job_id,
+            "wait_ms": 5000
+        }))
+        .await;
+        assert!(!is_err, "{done}");
+        assert_eq!(done["running"], false, "{done}");
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["exit_code"], 0, "{done}");
+        assert!(
+            done["stdout"].as_str().unwrap().contains("TAIL_DONE"),
+            "{done}"
+        );
+        assert!(!raw_done.contains(&gateway_key));
+        assert!(!raw_done.contains(&secret_tok));
+        assert!(done["redacted_secrets"].as_u64().unwrap() > 0, "{done}");
+
+        // Idempotent re-poll of completed job_id.
+        let (is_err, repoll, _) = call_bash(serde_json::json!({
+            "job_id": job_id,
+            "wait_ms": 0
+        }))
+        .await;
+        assert!(!is_err && repoll["status"] == "completed");
+
+        // Oversized (>64 KiB) background output enforces redaction capture limit when redaction is on,
+        // and retains 8 KiB head + 56 KiB tail while still stripping gateway_key when --no-redact is set.
+        let (_, oversized_redacted, _) = call_bash(serde_json::json!({
+            "command": "head -c 90000 /dev/zero | tr '\\0' 'x'",
+            "background": true,
+            "wait_ms": 5000
+        }))
+        .await;
+        assert_eq!(
+            oversized_redacted["truncated"], true,
+            "{oversized_redacted}"
+        );
+        assert_eq!(
+            oversized_redacted["stdout"],
+            "[output omitted: exceeded redaction capture limit]"
+        );
+
+        let unredacted_core = AgentTools::new(&root, directory.path().join("allowlist.toml"))
+            .unwrap()
+            .with_redaction(true, Some(&gateway_key))
+            .unwrap();
+        let oversized_tail = unredacted_core
+            .bash(
+                BashArgs {
+                    command: Some(format!(
+                        "printf 'HEAD %s\\n' '{gateway_key}'; head -c 90000 /dev/zero | tr '\\0' 'y'; printf '\\nTAIL_MARKER\\n'"
+                    )),
+                    background: true,
+                    wait_ms: Some(5000),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let oversized_json: serde_json::Value = serde_json::from_str(&oversized_tail).unwrap();
+        assert_eq!(oversized_json["truncated"], true, "{oversized_tail}");
+        assert!(oversized_json["stdout_omitted_bytes"].as_u64().unwrap() > 0);
+        assert!(
+            oversized_json["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("bytes omitted")
+        );
+        assert!(
+            oversized_json["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("TAIL_MARKER")
+        );
+        assert!(!oversized_tail.contains(&gateway_key));
+
+        // Ledger persisted with secrets stripped, and mutation lock is immediately free.
+        let raw_ledger = fs::read_to_string(root.join(".mcp-trash/state.json")).unwrap();
+        assert!(!raw_ledger.contains(&gateway_key));
+        assert!(!raw_ledger.contains(&secret_tok));
+        let ledger = WorkspaceLedger::load(&root).unwrap();
+        let last_cmd = ledger.data().recent_commands.last().unwrap();
+        assert_eq!(last_cmd.exit_code, Some(0));
+        assert!(!last_cmd.cancelled && !last_cmd.timed_out);
+
+        let fast = server
+            .core()
+            .bash(
+                BashArgs {
+                    command: Some("printf 'instant\\n'".into()),
+                    background: true,
+                    wait_ms: Some(2000),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let fast_json: serde_json::Value = serde_json::from_str(&fast).unwrap();
+        assert_eq!(fast_json["running"], false, "{fast}");
+        assert_eq!(fast_json["status"], "completed", "{fast}");
+        assert_eq!(fast_json["stdout"], "instant\n");
+    }
+
+    #[tokio::test]
+    async fn background_bash_kills_descendant_process_group_on_cancel_timeout_abort_and_retire() {
+        use crate::state::WorkspaceLedger;
+
+        let (_directory, server) = server();
+        let root = server.core().root().to_path_buf();
+
+        let call_bash = |args: serde_json::Value| {
+            let srv = server.clone();
+            async move {
+                let req = CallToolRequestParams::new("bash")
+                    .with_arguments(args.as_object().unwrap().clone());
+                let res = srv
+                    .guarded_call(req, CancellationToken::new())
+                    .await
+                    .unwrap();
+                let wire = serde_json::to_value(ServerResult::from(res)).unwrap();
+                serde_json::from_str::<serde_json::Value>(
+                    wire["content"][0]["text"].as_str().unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        // 1. Explicit cancel=true kills descendant process group and records cancelled=true.
+        let pid1_path = root.join("child1.pid");
+        let started1 = call_bash(serde_json::json!({
+            "command": "sleep 30 & echo $! > child1.pid; wait",
+            "background": true,
+            "wait_ms": 50
+        }))
+        .await;
+        let job1 = started1["job_id"].as_str().unwrap().to_owned();
+        let pid1 = wait_for_pid_file(&pid1_path).await;
+        let cancelled1 = call_bash(serde_json::json!({
+            "job_id": job1,
+            "cancel": true
+        }))
+        .await;
+        assert_eq!(cancelled1["running"], false, "{cancelled1}");
+        assert_eq!(cancelled1["status"], "cancelled", "{cancelled1}");
+        assert_eq!(cancelled1["cancelled"], true, "{cancelled1}");
+        assert_pid_exited(pid1).await;
+        assert!(
+            WorkspaceLedger::load(&root)
+                .unwrap()
+                .data()
+                .recent_commands
+                .last()
+                .unwrap()
+                .cancelled
+        );
+
+        // 2. Background job timeout_ms kills descendant process group and records timed_out=true.
+        let pid2_path = root.join("child2.pid");
+        let started2 = call_bash(serde_json::json!({
+            "command": "sleep 30 & echo $! > child2.pid; wait",
+            "background": true,
+            "timeout_ms": 350,
+            "wait_ms": 20
+        }))
+        .await;
+        let job2 = started2["job_id"].as_str().unwrap().to_owned();
+        let pid2 = wait_for_pid_file(&pid2_path).await;
+        let timed_out2 = call_bash(serde_json::json!({
+            "job_id": job2,
+            "wait_ms": 3000
+        }))
+        .await;
+        assert_eq!(timed_out2["running"], false, "{timed_out2}");
+        assert_eq!(timed_out2["status"], "timed_out", "{timed_out2}");
+        assert_eq!(timed_out2["timed_out"], true, "{timed_out2}");
+        assert_pid_exited(pid2).await;
+        assert!(
+            WorkspaceLedger::load(&root)
+                .unwrap()
+                .data()
+                .recent_commands
+                .last()
+                .unwrap()
+                .timed_out
+        );
+
+        // 3. ExecutionGuard::cancel_all() (/abort) kills active background job even between polls.
+        let pid3_path = root.join("child3.pid");
+        let started3 = call_bash(serde_json::json!({
+            "command": "sleep 30 & echo $! > child3.pid; wait",
+            "background": true,
+            "wait_ms": 20
+        }))
+        .await;
+        let job3 = started3["job_id"].as_str().unwrap().to_owned();
+        let pid3 = wait_for_pid_file(&pid3_path).await;
+        assert_eq!(server.guard.cancel_all(), 1);
+        assert_pid_exited(pid3).await;
+        let aborted3 = call_bash(serde_json::json!({
+            "job_id": job3,
+            "wait_ms": 2000
+        }))
+        .await;
+        assert_eq!(aborted3["running"], false, "{aborted3}");
+        assert_eq!(aborted3["cancelled"], true, "{aborted3}");
+
+        // 4. Workspace retirement kills any active background process group immediately.
+        let pid4_path = root.join("child4.pid");
+        let started4 = call_bash(serde_json::json!({
+            "command": "sleep 30 & echo $! > child4.pid; wait",
+            "background": true,
+            "wait_ms": 20
+        }))
+        .await;
+        assert_eq!(started4["running"], true, "{started4}");
+        let pid4 = wait_for_pid_file(&pid4_path).await;
+        server.core().retire();
+        assert_pid_exited(pid4).await;
+        server.core().shutdown_background_jobs().await;
     }
 }

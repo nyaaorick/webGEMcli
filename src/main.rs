@@ -124,7 +124,13 @@ async fn run(cli: Cli) -> AppResult<()> {
     let server = McpServer::from_shared(shared_tools, guard.clone());
     manager.resume_managed_workspace().await?;
     manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
-    let router = app(server, manager, key, address.port(), shutdown.clone());
+    let router = app(
+        server,
+        manager.clone(),
+        key,
+        address.port(),
+        shutdown.clone(),
+    );
     if unrestricted_fs {
         eprintln!(
             "WARNING: webgemcli --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
@@ -139,17 +145,43 @@ async fn run(cli: Cli) -> AppResult<()> {
             "sandbox"
         },
     );
+    let shutdown_manager = manager.clone();
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         guard.cancel_all();
+        shutdown_manager.current_tools().retire();
         shutdown.cancel();
     })
     .await?;
+    manager.current_tools().shutdown_background_jobs().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(sig) => {
+                        sig.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]

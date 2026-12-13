@@ -13,6 +13,11 @@ use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_BACKGROUND_TIMEOUT_MS: u64 = 600_000;
+pub const MAX_BACKGROUND_TIMEOUT_MS: u64 = 3_600_000;
+pub const DEFAULT_BACKGROUND_START_WAIT_MS: u64 = 1_000;
+pub const DEFAULT_BACKGROUND_POLL_WAIT_MS: u64 = 15_000;
+pub const MAX_BACKGROUND_WAIT_MS: u64 = 30_000;
 pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
 /// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -28,19 +33,47 @@ pub(crate) async fn execute_configured(
     cancel: CancellationToken,
     cargo_target_dir: Option<&Path>,
 ) -> io::Result<ProcessResult> {
-    let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
+    let (invocation, timeout_ms) = prepare(
+        sandbox,
+        command,
+        subpath,
+        (timeout_ms, DEFAULT_TIMEOUT_MS, max_timeout_ms),
+        cargo_target_dir,
+    )?;
+    process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
+}
+
+pub(crate) fn prepare(
+    sandbox: &SandboxPath,
+    command: &str,
+    subpath: Option<&str>,
+    (timeout_ms, default_timeout_ms, max_timeout_ms): (Option<u64>, u64, u64),
+    cargo_target_dir: Option<&Path>,
+) -> io::Result<(Command, u64)> {
+    let timeout_ms =
+        validate_arguments_with_limits(command, timeout_ms, default_timeout_ms, max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = sh_command(command);
     invocation.current_dir(strip_verbatim_prefix(cwd));
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
     }
-    process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
+    Ok((invocation, timeout_ms))
 }
 
+#[cfg(test)]
 fn validate_arguments_with_limit(
     command: &str,
     timeout_ms: Option<u64>,
+    max_timeout_ms: u64,
+) -> io::Result<u64> {
+    validate_arguments_with_limits(command, timeout_ms, DEFAULT_TIMEOUT_MS, max_timeout_ms)
+}
+
+fn validate_arguments_with_limits(
+    command: &str,
+    timeout_ms: Option<u64>,
+    default_timeout_ms: u64,
     max_timeout_ms: u64,
 ) -> io::Result<u64> {
     if command.trim().is_empty() {
@@ -49,7 +82,7 @@ fn validate_arguments_with_limit(
     if command.contains('\0') {
         return Err(invalid("command must not contain NUL"));
     }
-    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let timeout_ms = timeout_ms.unwrap_or(default_timeout_ms);
     if timeout_ms == 0 {
         return Err(invalid("timeout_ms must be positive"));
     }

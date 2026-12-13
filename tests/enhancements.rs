@@ -181,9 +181,8 @@ async fn redaction_keeps_tool_json_and_gateway_key_out_of_audit_and_tasks() {
     let output = tools
         .bash(
             BashArgs {
-                command: cmd,
-                subpath: None,
-                timeout_ms: None,
+                command: Some(cmd),
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -469,9 +468,10 @@ async fn bash_returns_json_and_persists_audit_on_success_failure_timeout() {
         let output = tools
             .bash(
                 BashArgs {
-                    command: command.into(),
+                    command: Some(command.into()),
                     subpath: Some("中文目录".into()),
                     timeout_ms: Some(timeout),
+                    ..Default::default()
                 },
                 CancellationToken::new(),
             )

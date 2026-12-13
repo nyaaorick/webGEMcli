@@ -102,10 +102,25 @@ impl CallSummary {
                 }
                 list_paths(seen.into_iter())
             }
-            "bash" => format!(
-                "$ {}",
-                clip_chars(&one_line(text("command").unwrap_or("")), MAX_COMMAND_CHARS)
-            ),
+            "bash" => {
+                if let Some(job_id) = text("job_id") {
+                    if args.get("cancel").and_then(Value::as_bool) == Some(true) {
+                        format!("cancel {}", clip_chars(&one_line(job_id), 40))
+                    } else {
+                        format!("poll {}", clip_chars(&one_line(job_id), 40))
+                    }
+                } else if args.get("background").and_then(Value::as_bool) == Some(true) {
+                    format!(
+                        "$ [bg] {}",
+                        clip_chars(&one_line(text("command").unwrap_or("")), MAX_COMMAND_CHARS)
+                    )
+                } else {
+                    format!(
+                        "$ {}",
+                        clip_chars(&one_line(text("command").unwrap_or("")), MAX_COMMAND_CHARS)
+                    )
+                }
+            }
             "get_pending_task" => text("task_id").unwrap_or("").to_owned(),
             "report_task_done" => {
                 report_status = args
@@ -144,6 +159,11 @@ impl CallSummary {
             "bash" => json().map(|value| {
                 if let Some(error) = value["error"].as_str() {
                     format!("error: {}", clip_chars(&one_line(error), 60))
+                } else if value["running"].as_bool() == Some(true) {
+                    match value["job_id"].as_str() {
+                        Some(id) => format!("running ({})", clip_chars(&one_line(id), 40)),
+                        None => "running".to_owned(),
+                    }
                 } else if value["timed_out"].as_bool() == Some(true) {
                     "timed out".to_owned()
                 } else if value["cancelled"].as_bool() == Some(true) {
@@ -345,6 +365,43 @@ mod tests {
         let finished = bash.finish(&[out], true);
         assert!(finished.ends_with("-> exit 2"), "{finished}");
         assert!(!finished.contains("PRIVATE"));
+
+        let bg_start = summary(
+            "bash",
+            json!({"command": "cargo test --workspace", "background": true}),
+        );
+        assert_eq!(bg_start.start(), "$ [bg] cargo test --workspace");
+        let bg_running = ContentBlock::text(
+            json!({"job_id": "bg_1234abcd5678", "running": true, "status": "running", "stdout": "SECRET"}).to_string(),
+        );
+        assert_eq!(
+            bg_start.finish(&[bg_running], false),
+            "$ [bg] cargo test --workspace -> running (bg_1234abcd5678)"
+        );
+        let bg_poll = summary("bash", json!({"job_id": "bg_1234abcd5678"}));
+        assert_eq!(bg_poll.start(), "poll bg_1234abcd5678");
+        assert_eq!(
+            bg_poll.finish(
+                &[ContentBlock::text(
+                    json!({"job_id": "bg_1234abcd5678", "running": false, "exit_code": 0})
+                        .to_string()
+                )],
+                false
+            ),
+            "poll bg_1234abcd5678 -> exit 0"
+        );
+        let bg_cancel = summary("bash", json!({"job_id": "bg_1234abcd5678", "cancel": true}));
+        assert_eq!(bg_cancel.start(), "cancel bg_1234abcd5678");
+        assert_eq!(
+            bg_cancel.finish(
+                &[ContentBlock::text(
+                    json!({"job_id": "bg_1234abcd5678", "running": false, "cancelled": true})
+                        .to_string()
+                )],
+                false
+            ),
+            "cancel bg_1234abcd5678 -> cancelled"
+        );
     }
 
     #[test]

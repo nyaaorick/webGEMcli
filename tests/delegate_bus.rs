@@ -32,38 +32,51 @@ impl TestServer {
         let allowlist = dir.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
         let key_file = dir.path().join("secret.key");
-        let port = free_port();
+        let canonical_root = fs::canonicalize(&root).unwrap().display().to_string();
+        let stderr_log = dir.path().join("gateway.stderr");
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_webgemcli"));
-        cmd.args([
-            "--root",
-            root.to_str().unwrap(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--allowlist",
-            allowlist.to_str().unwrap(),
-            "--key-file",
-            key_file.to_str().unwrap(),
-        ]);
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut attempt = 0;
+        let (child, port) = 'spawn: loop {
+            attempt += 1;
+            let port = free_port();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_webgemcli"));
+            cmd.args([
+                "--root",
+                root.to_str().unwrap(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--allowlist",
+                allowlist.to_str().unwrap(),
+                "--key-file",
+                key_file.to_str().unwrap(),
+            ]);
+            let mut child = cmd
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&stderr_log).unwrap())
+                .spawn()
+                .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("webgemcli exited early with {status}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let stderr = fs::read_to_string(&stderr_log).unwrap_or_default();
+                    if attempt < 5 && stderr.contains("Address already in use") {
+                        continue 'spawn;
+                    }
+                    panic!("webgemcli exited early with {status}: {stderr}");
+                }
+                if let Ok((200, body)) = http_request(port, "GET", "/health", &[], None)
+                    && let Ok(health) = serde_json::from_str::<Value>(&body)
+                    && health["root"].as_str() == Some(canonical_root.as_str())
+                {
+                    break 'spawn (child, port);
+                }
+                assert!(Instant::now() < deadline, "server did not become healthy");
+                std::thread::sleep(Duration::from_millis(50));
             }
-            if let Ok((200, _)) = http_request(port, "GET", "/health", &[], None) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "server did not become healthy");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        };
         let key = fs::read_to_string(&key_file).unwrap().trim().to_owned();
         Self {
             _dir: dir,

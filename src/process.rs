@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -74,27 +75,69 @@ pub async fn run(
 /// capture budget is rejected. Unlike shell::execute_configured, this generic runner does
 /// not impose the shell-specific 300-second timeout cap.
 pub async fn run_with_capture(
-    mut command: Command,
+    command: Command,
     timeout_ms: u64,
     max_bytes: usize,
     capture_mode: CaptureMode,
     cancel: CancellationToken,
 ) -> io::Result<ProcessResult> {
-    if timeout_ms == 0 || max_bytes == 0 {
+    let output = ProcessOutput::new(max_bytes, capture_mode)?;
+    run_with_output(command, timeout_ms, &output, cancel).await
+}
+
+/// Pollers copy only the bounded buffers. Never hold a lock across pipe I/O,
+/// UTF-8 decoding, redaction, or an await.
+pub(crate) struct ProcessOutput {
+    started: Instant,
+    stdout: Mutex<Capture>,
+    stderr: Mutex<Capture>,
+}
+
+impl ProcessOutput {
+    pub(crate) fn new(max_bytes: usize, mode: CaptureMode) -> io::Result<Self> {
+        if max_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_bytes must be positive",
+            ));
+        }
+        Ok(Self {
+            started: Instant::now(),
+            stdout: Mutex::new(Capture::new(max_bytes, mode)),
+            stderr: Mutex::new(Capture::new(max_bytes, mode)),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> ProcessResult {
+        let stdout = self.stdout.lock().expect("stdout capture").clone();
+        let stderr = self.stderr.lock().expect("stderr capture").clone();
+        make_result(stdout, stderr, self.started)
+    }
+}
+
+pub(crate) struct SpawnedProcess {
+    child: Child,
+    tree: platform::TreeGuard,
+    stdout_pipe: tokio::process::ChildStdout,
+    stderr_pipe: tokio::process::ChildStderr,
+    deadline: Instant,
+}
+
+pub(crate) fn spawn_with_output(
+    mut command: Command,
+    timeout_ms: u64,
+    output: &ProcessOutput,
+) -> io::Result<SpawnedProcess> {
+    if timeout_ms == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "timeout_ms and max_bytes must be positive",
+            "timeout_ms must be positive",
         ));
     }
-    let started = Instant::now();
-    let deadline = started
+    let deadline = output
+        .started
         .checked_add(Duration::from_millis(timeout_ms))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout_ms is too large"))?;
-    let mut stdout = Capture::new(max_bytes, capture_mode);
-    let mut stderr = Capture::new(max_bytes, capture_mode);
-    if cancel.is_cancelled() {
-        return Ok(make_result(None, stdout, stderr, started, false, true));
-    }
 
     command
         .kill_on_drop(true)
@@ -102,71 +145,117 @@ pub async fn run_with_capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // There is intentionally no await between spawn and acquiring the guard.
-    let (mut child, mut tree) = platform::spawn(&mut command)?;
-    let mut stdout_pipe = child
+    let (mut child, tree) = platform::spawn(&mut command)?;
+    let stdout_pipe = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
-    let mut stderr_pipe = child
+    let stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
-    let mut status = None;
+    Ok(SpawnedProcess {
+        child,
+        tree,
+        stdout_pipe,
+        stderr_pipe,
+        deadline,
+    })
+}
 
-    enum Completion {
-        Finished(io::Result<()>),
-        Timeout,
-        Cancelled,
-    }
-    let completion = {
-        let execution = async {
-            tokio::try_join!(
-                wait(&mut child, &mut status),
-                drain(&mut stdout_pipe, &mut stdout),
-                drain(&mut stderr_pipe, &mut stderr),
-            )?;
-            Ok(())
-        };
-        tokio::pin!(execution);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Completion::Cancelled,
-            _ = tokio::time::sleep_until(deadline) => Completion::Timeout,
-            result = &mut execution => Completion::Finished(result),
-        }
-    };
+impl SpawnedProcess {
+    pub(crate) async fn wait(
+        mut self,
+        output: &ProcessOutput,
+        cancel: CancellationToken,
+    ) -> io::Result<ProcessResult> {
+        let mut status = None;
 
-    // Also kill descendants after normal completion, even if they closed their
-    // inherited pipes and outlived their parent. Drop does the same if any
-    // earlier operation errors or the future is dropped.
-    // Cleanup is best effort so a kill failure cannot discard the child's result.
-    let _ = tree.terminate();
-    let (timed_out, cancelled) = match completion {
-        Completion::Finished(result) => {
-            result?;
-            (false, false)
+        enum Completion {
+            Finished(io::Result<()>),
+            Timeout,
+            Cancelled,
         }
-        reason => {
-            // Killing the tree is synchronous; reaping and final pipe draining
-            // are bounded separately, never an unbounded wait after the deadline.
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+        let completion = {
+            let execution = async {
                 tokio::try_join!(
-                    wait(&mut child, &mut status),
-                    drain(&mut stdout_pipe, &mut stdout),
-                    drain(&mut stderr_pipe, &mut stderr),
+                    wait(&mut self.child, &mut status),
+                    drain(&mut self.stdout_pipe, &output.stdout),
+                    drain(&mut self.stderr_pipe, &output.stderr),
+                )?;
+                Ok(())
+            };
+            tokio::pin!(execution);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Completion::Cancelled,
+                _ = tokio::time::sleep_until(self.deadline) => Completion::Timeout,
+                result = &mut execution => Completion::Finished(result),
+            }
+        };
+
+        // Also kill descendants after normal completion, even if they closed their
+        // inherited pipes and outlived their parent. Drop does the same if any
+        // earlier operation errors or the future is dropped.
+        // Cleanup is best effort so a kill failure cannot discard the child's result.
+        let _ = self.tree.terminate();
+        let (timed_out, cancelled) = match completion {
+            Completion::Finished(result) => {
+                result?;
+                (false, false)
+            }
+            reason => {
+                // Killing the tree is synchronous; reaping and final pipe draining
+                // are bounded separately, never an unbounded wait after the deadline.
+                let _ = self.child.start_kill();
+                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+                    tokio::try_join!(
+                        wait(&mut self.child, &mut status),
+                        drain(&mut self.stdout_pipe, &output.stdout),
+                        drain(&mut self.stderr_pipe, &output.stderr),
+                    )
+                })
+                .await;
+                (
+                    matches!(reason, Completion::Timeout),
+                    matches!(reason, Completion::Cancelled),
                 )
-            })
-            .await;
-            (
-                matches!(reason, Completion::Timeout),
-                matches!(reason, Completion::Cancelled),
-            )
-        }
-    };
-    Ok(make_result(
-        status, stdout, stderr, started, timed_out, cancelled,
-    ))
+            }
+        };
+        Ok(ProcessResult {
+            exit_code: status.and_then(|status| status.code()),
+            timed_out,
+            cancelled,
+            ..output.snapshot()
+        })
+    }
+}
+
+pub(crate) async fn run_with_output(
+    command: Command,
+    timeout_ms: u64,
+    output: &ProcessOutput,
+    cancel: CancellationToken,
+) -> io::Result<ProcessResult> {
+    if timeout_ms == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout_ms must be positive",
+        ));
+    }
+    output
+        .started
+        .checked_add(Duration::from_millis(timeout_ms))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout_ms is too large"))?;
+    if cancel.is_cancelled() {
+        return Ok(ProcessResult {
+            cancelled: true,
+            ..output.snapshot()
+        });
+    }
+    spawn_with_output(command, timeout_ms, output)?
+        .wait(output, cancel)
+        .await
 }
 
 async fn wait(child: &mut Child, status: &mut Option<ExitStatus>) -> io::Result<()> {
@@ -174,36 +263,29 @@ async fn wait(child: &mut Child, status: &mut Option<ExitStatus>) -> io::Result<
     Ok(())
 }
 
-async fn drain(reader: &mut (impl AsyncRead + Unpin), capture: &mut Capture) -> io::Result<()> {
+async fn drain(reader: &mut (impl AsyncRead + Unpin), capture: &Mutex<Capture>) -> io::Result<()> {
     let mut buffer = [0u8; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
             return Ok(());
         }
-        capture.push(&buffer[..count]);
+        capture.lock().expect("pipe capture").push(&buffer[..count]);
     }
 }
 
-fn make_result(
-    status: Option<ExitStatus>,
-    stdout: Capture,
-    stderr: Capture,
-    started: Instant,
-    timed_out: bool,
-    cancelled: bool,
-) -> ProcessResult {
+fn make_result(stdout: Capture, stderr: Capture, started: Instant) -> ProcessResult {
     let stdout_total_bytes = stdout.total;
     let stderr_total_bytes = stderr.total;
     let (stdout, stdout_omitted_bytes) = stdout.finish();
     let (stderr, stderr_omitted_bytes) = stderr.finish();
     ProcessResult {
-        exit_code: status.and_then(|status| status.code()),
+        exit_code: None,
         stdout,
         stderr,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        timed_out,
-        cancelled,
+        timed_out: false,
+        cancelled: false,
         truncated: stdout_omitted_bytes != 0 || stderr_omitted_bytes != 0,
         stdout_truncated: stdout_omitted_bytes != 0,
         stderr_truncated: stderr_omitted_bytes != 0,
@@ -214,6 +296,7 @@ fn make_result(
     }
 }
 
+#[derive(Clone)]
 struct Capture {
     mode: CaptureMode,
     head_limit: usize,

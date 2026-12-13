@@ -1,14 +1,173 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::args::{BashArgs, GetPendingTaskArgs, ReportTaskDoneArgs};
 use super::helpers::{poisoned, problem, tail_utf8};
 use super::{AgentTools, ToolResult};
+use crate::guard::ExecutionGuard;
+use crate::process::{CaptureMode, ProcessOutput, ProcessResult};
 use crate::redact::{PLACEHOLDER_PREFIX, TextKind, text_kind_for_command};
 use crate::state::CommandRecord;
 use crate::task_bus::{
     AcceptanceCommandResult, AcceptanceRecordInput, ReportStatus, ReportSubmission, TaskStatus,
     TaskTemplate, result_delimiters,
 };
+
+const MAX_RETAINED_JOBS: usize = 16;
+
+pub(super) struct BackgroundJobs {
+    shutdown_token: CancellationToken,
+    entries: Mutex<VecDeque<Arc<BackgroundJob>>>,
+}
+
+impl Default for BackgroundJobs {
+    fn default() -> Self {
+        Self {
+            shutdown_token: CancellationToken::new(),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl Drop for BackgroundJobs {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+    }
+}
+
+pub(super) struct BackgroundJob {
+    id: String,
+    kind: TextKind,
+    command_hits: usize,
+    output: Arc<ProcessOutput>,
+    cancel: CancellationToken,
+    state: Mutex<JobState>,
+    done: watch::Sender<bool>,
+}
+
+enum JobState {
+    Running,
+    Finished(FinishedJob),
+}
+
+struct FinishedJob {
+    result: Result<ProcessResult, String>,
+    redacted_hits: usize,
+    ledger_error: Option<String>,
+}
+
+struct GuardCleanup(Option<(ExecutionGuard, String)>);
+
+impl Drop for GuardCleanup {
+    fn drop(&mut self) {
+        if let Some((guard, id)) = self.0.take() {
+            guard.remove(&id);
+        }
+    }
+}
+
+impl BackgroundJobs {
+    pub(super) fn active_job_id(&self) -> Option<String> {
+        let entries = self.entries.lock().expect("background jobs mutex poisoned");
+        entries
+            .iter()
+            .rev()
+            .find(|job| !*job.done.borrow())
+            .map(|job| job.id.clone())
+    }
+
+    fn get(&self, job_id: &str) -> Option<Arc<BackgroundJob>> {
+        let entries = self.entries.lock().expect("background jobs mutex poisoned");
+        entries.iter().find(|job| job.id == job_id).cloned()
+    }
+
+    fn insert(&self, job: Arc<BackgroundJob>) {
+        let mut entries = self.entries.lock().expect("background jobs mutex poisoned");
+        while entries.len() >= MAX_RETAINED_JOBS {
+            if let Some(pos) = entries.iter().position(|entry| *entry.done.borrow()) {
+                entries.remove(pos);
+            } else {
+                break;
+            }
+        }
+        entries.push_back(job);
+    }
+
+    pub(super) fn cancel_active(&self) -> usize {
+        let active: Vec<CancellationToken> = self
+            .entries
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .iter()
+            .filter(|job| !*job.done.borrow())
+            .map(|job| job.cancel.clone())
+            .collect();
+        for token in &active {
+            token.cancel();
+        }
+        active.len()
+    }
+
+    pub(super) fn retire(&self) {
+        self.shutdown_token.cancel();
+        self.cancel_active();
+    }
+
+    pub(super) async fn cancel_active_and_wait(&self) {
+        self.cancel_active();
+        self.wait_for_active().await;
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.retire();
+        self.wait_for_active().await;
+    }
+
+    async fn wait_for_active(&self) {
+        let waiters: Vec<watch::Receiver<bool>> = self
+            .entries
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .iter()
+            .filter(|job| !*job.done.borrow())
+            .map(|job| job.done.subscribe())
+            .collect();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+            for mut rx in waiters {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        })
+        .await;
+    }
+}
+
+fn generate_job_id() -> String {
+    let mut bytes = [0u8; 6];
+    rand::fill(&mut bytes);
+    let mut out = String::with_capacity(15);
+    out.push_str("bg_");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn job_status_label(result: &ProcessResult) -> &'static str {
+    if result.cancelled {
+        "cancelled"
+    } else if result.timed_out {
+        "timed_out"
+    } else if result.exit_code == Some(0) {
+        "completed"
+    } else {
+        "failed"
+    }
+}
 
 impl AgentTools {
     pub fn get_pending_task(&self, args: GetPendingTaskArgs) -> String {
@@ -39,7 +198,7 @@ impl AgentTools {
             "Use only read-only tools and return the result in your final assistant message."
                 .to_owned()
         } else {
-            "Explore with read-only tools first, batch edits into as few edit calls as practical, verify with bash, and call report_task_done when finished.".to_owned()
+            "Explore with read-only tools first, batch edits into as few edit calls as practical, verify with bash (use background=true and poll with job_id for commands over ~45s), and call report_task_done when finished.".to_owned()
         }];
         if let Some(instr) = &template_instructions {
             protocol_parts.push(instr.clone());
@@ -185,6 +344,9 @@ impl AgentTools {
                     "task {} is already finalized with status {:?}",
                     task.task_id, task.status
                 )));
+            }
+            if self.has_running_background_job() {
+                return Err(self.busy_mutation_error());
             }
             if !task.acceptance_commands.is_empty() {
                 let _operation = self.begin_mutation(&cancel).await?;
@@ -399,6 +561,9 @@ impl AgentTools {
             redacted += hits;
             symbols
         } else {
+            if !task.status.is_terminal() {
+                self.cancel_background_jobs();
+            }
             None
         };
         let record = bus.report_task_done(
@@ -439,26 +604,84 @@ impl AgentTools {
     }
 
     pub async fn bash(&self, args: BashArgs, cancel: CancellationToken) -> String {
-        self.json_response(self.bash_inner(args, cancel).await, None)
+        self.bash_with_guard(args, cancel, None).await
+    }
+
+    pub async fn bash_with_guard(
+        &self,
+        args: BashArgs,
+        cancel: CancellationToken,
+        guard: Option<&ExecutionGuard>,
+    ) -> String {
+        self.json_response(self.bash_inner(args, cancel, guard).await, None)
     }
 
     pub(super) async fn bash_inner(
         &self,
         args: BashArgs,
         cancel: CancellationToken,
+        guard: Option<&ExecutionGuard>,
     ) -> ToolResult<String> {
+        if let Some(raw_job_id) = args.job_id.as_deref() {
+            if args.command.is_some() {
+                return Err(problem("cannot combine command with job_id"));
+            }
+            if args.subpath.is_some() || args.timeout_ms.is_some() {
+                return Err(problem(
+                    "subpath and timeout_ms cannot be combined with job_id",
+                ));
+            }
+            let job_id = raw_job_id.trim();
+            if job_id.is_empty() {
+                return Err(problem("job_id must not be empty"));
+            }
+            let job = self
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| problem(format!("unknown bash job_id: {job_id}")))?;
+            if args.cancel {
+                return self.cancel_job(&job, &cancel).await;
+            }
+            let wait_ms = args
+                .wait_ms
+                .unwrap_or(crate::shell::DEFAULT_BACKGROUND_POLL_WAIT_MS)
+                .min(crate::shell::MAX_BACKGROUND_WAIT_MS);
+            return self.poll_job(&job, wait_ms, &cancel, false).await;
+        }
+
+        if args.cancel {
+            return Err(problem("cancel requires job_id"));
+        }
+        if !args.background && args.wait_ms.is_some() {
+            return Err(problem("wait_ms requires background=true or job_id"));
+        }
+
+        let raw_command = args.command.as_deref().unwrap_or("");
+        if args.background {
+            return self
+                .start_background_bash(
+                    raw_command,
+                    args.subpath.as_deref(),
+                    args.timeout_ms,
+                    args.wait_ms,
+                    cancel,
+                    guard,
+                )
+                .await;
+        }
+
         let _operation = self.begin_mutation(&cancel).await?;
         let mut result = crate::shell::execute_configured(
             &self.sandbox,
-            &args.command,
+            raw_command,
             args.subpath.as_deref(),
             (args.timeout_ms, crate::shell::MAX_TIMEOUT_MS),
             cancel,
             self.cargo_target_dir.as_deref(),
         )
         .await;
-        let kind = text_kind_for_command(&args.command);
-        let (command, mut hits) = self.redactor.redact_counted(kind, &args.command);
+        let kind = text_kind_for_command(raw_command);
+        let (command, mut hits) = self.redactor.redact_counted(kind, raw_command);
         if let Ok(result) = &mut result {
             hits += self.redactor.filter_process(kind, result);
         }
@@ -494,6 +717,261 @@ impl AgentTools {
         if let Some(error) = ledger_error {
             value["ledger_error"] = serde_json::Value::String(error.to_string());
         }
+        Ok(json_with_count(value, hits))
+    }
+
+    async fn start_background_bash(
+        &self,
+        raw_command: &str,
+        subpath: Option<&str>,
+        timeout_ms: Option<u64>,
+        wait_ms: Option<u64>,
+        call_cancel: CancellationToken,
+        guard: Option<&ExecutionGuard>,
+    ) -> ToolResult<String> {
+        let wait_ms = wait_ms
+            .unwrap_or(crate::shell::DEFAULT_BACKGROUND_START_WAIT_MS)
+            .min(crate::shell::MAX_BACKGROUND_WAIT_MS);
+        let mutation_guard = self.begin_mutation_owned(&call_cancel).await?;
+        let kind = text_kind_for_command(raw_command);
+        let (redacted_command, command_hits) = self.redactor.redact_counted(kind, raw_command);
+        let redacted_subpath = self
+            .redactor
+            .redact(TextKind::Source, subpath.unwrap_or("."));
+
+        let prepared = crate::shell::prepare(
+            &self.sandbox,
+            raw_command,
+            subpath,
+            (
+                timeout_ms,
+                crate::shell::DEFAULT_BACKGROUND_TIMEOUT_MS,
+                crate::shell::MAX_BACKGROUND_TIMEOUT_MS,
+            ),
+            self.cargo_target_dir.as_deref(),
+        )
+        .and_then(|(invocation, timeout_ms)| {
+            let output = Arc::new(ProcessOutput::new(
+                crate::shell::MAX_OUTPUT_BYTES,
+                CaptureMode::HeadTail,
+            )?);
+            let spawned = crate::process::spawn_with_output(invocation, timeout_ms, &output)?;
+            Ok((output, spawned))
+        });
+
+        let (output, spawned) = match prepared {
+            Ok(pair) => pair,
+            Err(error) => {
+                let mut hits = command_hits;
+                let (redacted_error, count) =
+                    self.redactor.redact_counted(kind, &error.to_string());
+                hits += count;
+                let record = CommandRecord {
+                    command: redacted_command,
+                    subpath: redacted_subpath,
+                    timestamp: String::new(),
+                    duration_ms: 0,
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: false,
+                    error: Some(redacted_error.clone()),
+                };
+                let ledger_error = self
+                    .ledger
+                    .lock()
+                    .map_err(poisoned)?
+                    .record_command(record)
+                    .err();
+                drop(mutation_guard);
+                let mut value = serde_json::json!({ "error": redacted_error });
+                if let Some(err) = ledger_error {
+                    value["ledger_error"] = serde_json::Value::String(err.to_string());
+                }
+                return Ok(json_with_count(value, hits));
+            }
+        };
+
+        let job_id = generate_job_id();
+        let job_cancel = self.jobs.shutdown_token.child_token();
+        let guard_id = format!("bash-job-{job_id}");
+        let guard_reg = guard.and_then(|g| {
+            g.register(guard_id.clone())
+                .ok()
+                .map(|token| (g.clone(), guard_id, token))
+        });
+        let (done_tx, _) = watch::channel(false);
+        let job = Arc::new(BackgroundJob {
+            id: job_id,
+            kind,
+            command_hits,
+            output: output.clone(),
+            cancel: job_cancel.clone(),
+            state: Mutex::new(JobState::Running),
+            done: done_tx,
+        });
+        self.jobs.insert(job.clone());
+
+        let ledger = self.ledger.clone();
+        let redactor = self.redactor.clone();
+        let job_for_task = job.clone();
+        tokio::spawn(async move {
+            let (guard_cleanup, guard_token) = match guard_reg {
+                Some((g, id, token)) => (GuardCleanup(Some((g, id))), Some(token)),
+                None => (GuardCleanup(None), None),
+            };
+            let wait_fut = spawned.wait(&output, job_cancel.clone());
+            let raw_result = match guard_token {
+                Some(gt) => {
+                    let forward_cancel = async {
+                        gt.cancelled().await;
+                        job_cancel.cancel();
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        res = wait_fut => res,
+                        _ = forward_cancel => unreachable!(),
+                    }
+                }
+                None => wait_fut.await,
+            };
+
+            let mut hits = command_hits;
+            let final_result = match raw_result {
+                Ok(mut proc_res) => {
+                    hits += redactor.filter_process(kind, &mut proc_res);
+                    Ok(proc_res)
+                }
+                Err(err) => {
+                    let (msg, count) = redactor.redact_counted(kind, &err.to_string());
+                    hits += count;
+                    Err(msg)
+                }
+            };
+            let record = CommandRecord {
+                command: redacted_command,
+                subpath: redacted_subpath,
+                timestamp: String::new(),
+                duration_ms: final_result.as_ref().map_or(0, |r| r.duration_ms),
+                exit_code: final_result.as_ref().ok().and_then(|r| r.exit_code),
+                timed_out: final_result.as_ref().is_ok_and(|r| r.timed_out),
+                cancelled: final_result.as_ref().is_ok_and(|r| r.cancelled),
+                error: final_result.as_ref().err().cloned(),
+            };
+            let ledger_error = match ledger.lock() {
+                Ok(mut guard) => guard.record_command(record).err().map(|e| e.to_string()),
+                Err(_) => Some("workspace ledger mutex poisoned".to_owned()),
+            };
+            *job_for_task
+                .state
+                .lock()
+                .expect("background job state mutex poisoned") = JobState::Finished(FinishedJob {
+                result: final_result,
+                redacted_hits: hits,
+                ledger_error,
+            });
+            drop(guard_cleanup);
+            drop(mutation_guard);
+            job_for_task.done.send_replace(true);
+        });
+
+        self.poll_job(&job, wait_ms, &call_cancel, true).await
+    }
+
+    async fn cancel_job(
+        &self,
+        job: &Arc<BackgroundJob>,
+        call_cancel: &CancellationToken,
+    ) -> ToolResult<String> {
+        let mut done_rx = job.done.subscribe();
+        if !*done_rx.borrow() {
+            job.cancel.cancel();
+            let call_cancelled = tokio::select! {
+                biased;
+                _ = call_cancel.cancelled() => true,
+                _ = done_rx.wait_for(|done| *done) => false,
+            };
+            if call_cancelled {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(750),
+                    done_rx.wait_for(|done| *done),
+                )
+                .await;
+            }
+        }
+        self.render_job(job, false)
+    }
+
+    async fn poll_job(
+        &self,
+        job: &Arc<BackgroundJob>,
+        wait_ms: u64,
+        call_cancel: &CancellationToken,
+        include_command_hits_when_running: bool,
+    ) -> ToolResult<String> {
+        let mut done_rx = job.done.subscribe();
+        if !*done_rx.borrow() && wait_ms > 0 {
+            let call_cancelled = tokio::select! {
+                biased;
+                _ = call_cancel.cancelled() => true,
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+                _ = done_rx.wait_for(|done| *done) => false,
+            };
+            if call_cancelled {
+                if job.cancel.is_cancelled() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(750),
+                        done_rx.wait_for(|done| *done),
+                    )
+                    .await;
+                } else {
+                    return Err(problem("execution was cancelled"));
+                }
+            }
+        }
+        self.render_job(job, include_command_hits_when_running)
+    }
+
+    fn render_job(
+        &self,
+        job: &BackgroundJob,
+        include_command_hits_when_running: bool,
+    ) -> ToolResult<String> {
+        {
+            let state = job
+                .state
+                .lock()
+                .expect("background job state mutex poisoned");
+            if let JobState::Finished(finished) = &*state {
+                let mut value = match &finished.result {
+                    Ok(proc_res) => {
+                        let mut v = serde_json::to_value(proc_res)?;
+                        v["job_id"] = job.id.clone().into();
+                        v["running"] = false.into();
+                        v["status"] = job_status_label(proc_res).into();
+                        v
+                    }
+                    Err(error) => serde_json::json!({
+                        "job_id": job.id,
+                        "running": false,
+                        "status": "failed",
+                        "error": error,
+                    }),
+                };
+                if let Some(ref ledger_error) = finished.ledger_error {
+                    value["ledger_error"] = ledger_error.clone().into();
+                }
+                return Ok(json_with_count(value, finished.redacted_hits));
+            }
+        }
+        let mut snapshot = job.output.snapshot();
+        let mut hits = self.redactor.filter_process(job.kind, &mut snapshot);
+        if include_command_hits_when_running {
+            hits += job.command_hits;
+        }
+        let mut value = serde_json::to_value(snapshot)?;
+        value["job_id"] = job.id.clone().into();
+        value["running"] = true.into();
+        value["status"] = "running".into();
         Ok(json_with_count(value, hits))
     }
 

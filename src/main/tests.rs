@@ -340,3 +340,181 @@ async fn workspace_hot_switch_preserves_cli_read_roots() {
     let switched = manager.current_tools();
     assert_eq!(switched.read_root_aliases(), vec!["@shots"]);
 }
+
+#[tokio::test]
+async fn workspace_switch_conflicts_during_background_bash_and_replace_terminates_process_group() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+    use webgemcli::tools::BashArgs;
+
+    let dir = tempdir().unwrap();
+    let root1 = dir.path().join("root1");
+    let root2 = dir.path().join("root2");
+    fs::create_dir_all(&root1).unwrap();
+    fs::create_dir_all(&root2).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let protected = vec![allowlist.clone(), key_file.clone()];
+
+    let tools = AgentTools::new_with_options(&root1, &allowlist, false, protected.clone()).unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared,
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_key: None,
+        runtime: None,
+    };
+    manager.claim_workspace(&root1).unwrap();
+
+    let started = manager
+        .current_tools()
+        .bash(
+            BashArgs {
+                command: Some("sleep 30 & echo $! > bg.pid; wait".into()),
+                background: true,
+                wait_ms: Some(20),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let started_json: serde_json::Value = serde_json::from_str(&started).unwrap();
+    assert_eq!(started_json["running"], true, "{started}");
+
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(root1.join("bg.pid")).await
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Workspace switching refuses with 409 Conflict while the background job runs.
+    let (status, body) = manager.switch_root(&root2).await.unwrap_err();
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert_eq!(body.0["error"], "workspace_busy");
+    assert_eq!(
+        manager.current_tools().root(),
+        fs::canonicalize(&root1).unwrap()
+    );
+
+    // Forced workspace replacement retires the old tools and kills the background process group.
+    let next_tools = manager.build_tools(&root2).unwrap();
+    let old_tools = manager.current_tools();
+    manager.replace_tools(next_tools);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if unsafe { libc::kill(pid as i32, 0) } == -1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("retired workspace background process group did not exit");
+    old_tools.shutdown_background_jobs().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn forced_task_submit_cancels_background_job_without_retiring_live_workspace() {
+    use axum::http::StatusCode;
+    use webgemcli::tools::BashArgs;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let protected = vec![allowlist.clone(), key_file.clone()];
+
+    let tools = AgentTools::new_with_options(&root, &allowlist, false, protected.clone()).unwrap();
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = WorkspaceManager {
+        workspace_lock: std::sync::Mutex::new(std::collections::HashMap::new()),
+        current: shared,
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_key: None,
+        runtime: None,
+    };
+    manager.claim_workspace(&root).unwrap();
+
+    let started = manager
+        .current_tools()
+        .bash(
+            BashArgs {
+                command: Some("sleep 30".into()),
+                background: true,
+                wait_ms: Some(20),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let started_json: serde_json::Value = serde_json::from_str(&started).unwrap();
+    assert_eq!(started_json["running"], true, "{started}");
+
+    // Non-forced task submission rejects with 409 Conflict while a background job runs.
+    let unforced: webgemcli::task_bus::SubmitTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "blocked",
+            "force": false,
+        }))
+        .unwrap();
+    let (status, _) = manager.submit_task(unforced).await.unwrap_err();
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Forced non-managed submission cancels the running background job without retiring
+    // the live AgentTools, so subsequent background jobs on the same workspace still run.
+    let forced: webgemcli::task_bus::SubmitTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "takeover",
+            "force": true,
+        }))
+        .unwrap();
+    manager.submit_task(forced).await.unwrap();
+    assert!(!manager.current_tools().has_running_background_job());
+
+    let next_job = manager
+        .current_tools()
+        .bash(
+            BashArgs {
+                command: Some("echo alive".into()),
+                background: true,
+                wait_ms: Some(5000),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let next_json: serde_json::Value = serde_json::from_str(&next_job).unwrap();
+    assert_eq!(next_json["running"], false, "{next_job}");
+    assert_eq!(next_json["cancelled"], false, "{next_job}");
+    assert_eq!(next_json["exit_code"], 0, "{next_job}");
+    assert!(
+        next_json["stdout"].as_str().unwrap_or("").contains("alive"),
+        "{next_job}"
+    );
+}

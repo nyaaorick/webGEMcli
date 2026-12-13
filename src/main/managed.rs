@@ -124,6 +124,12 @@ impl WorkspaceManager {
             (task_bus_status(&e), Json(json!({"error": text})))
         };
         let Some(request) = req.managed.clone() else {
+            if current.has_running_background_job() {
+                if !req.force {
+                    return Err(workspace_conflict("a background bash job is in progress"));
+                }
+                current.cancel_and_wait_background_jobs().await;
+            }
             if req.base_head.is_none() {
                 req.base_head = resolve_git_head(current.root());
             }
@@ -152,6 +158,9 @@ impl WorkspaceManager {
         };
 
         let runtime = self.runtime()?;
+        if req.force && current.has_running_background_job() {
+            current.cancel_and_wait_background_jobs().await;
+        }
         let _mutation = current
             .mutation_lock()
             .try_lock()
@@ -473,6 +482,7 @@ impl WorkspaceManager {
         let bus = current
             .task_bus()
             .ok_or_else(|| internal("task bus is unavailable"))?;
+        current.cancel_background_jobs();
         let _mutation = current.mutation_lock().lock().await;
         let mut value = serde_json::to_value(&report).map_err(internal)?;
         // Preserve identifiers used by the runtime protocol.

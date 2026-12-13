@@ -682,6 +682,7 @@ async fn run_cli(args: Vec<String>) -> std::process::Output {
             .env_remove("WEBGEMCLI_UI_MODE")
             .env_remove("WEBGEMCLI_WEB_MODEL")
             .env_remove("WEBGEMCLI_READY_TIMEOUT_SEC")
+            .env_remove("WEBGEMCLI_NUDGE_TIMEOUT_SEC")
             .output()
             .unwrap()
     })
@@ -3560,4 +3561,323 @@ async fn task_watch_follows_a_task_and_task_steer_targets_the_active_one() {
     )
     .await;
     assert_eq!(missing.status.code(), Some(1));
+}
+
+async fn spawn_nudge_edge_case_chrome(
+    gw_port: u16,
+    gw_key: String,
+    claim_on_turn1: bool,
+    turn1_reply: String,
+    fail_turn2_without_reply: bool,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let http_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let ws_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = http_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_line = String::from_utf8_lossy(&buf[..n]);
+            let tab = json!({
+                "id": "TAB_NUDGE",
+                "type": "page",
+                "title": "Gemini",
+                "url": "https://gemini.google.com/app/nudge_session",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/TAB_NUDGE")
+            });
+            let body = if req_line.contains("/json/new") {
+                tab.to_string()
+            } else {
+                json!([tab]).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let recorded_ws = recorded.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            let recorded_conn = recorded_ws.clone();
+            let gw_key = gw_key.clone();
+            let turn1_reply = turn1_reply.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut turn = 0usize;
+                let mut current_task_id = String::new();
+                let replies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "Input.insertText" => {
+                            let s = req["params"]["text"].as_str().unwrap_or("").to_owned();
+                            if s != "@" && s != " " && s != "MyApp" {
+                                recorded_conn.lock().unwrap().push(s.clone());
+                                turn += 1;
+                                if let Some((_, rest)) = s.split_once("task_id=\"")
+                                    && let Some((tid, _)) = rest.split_once('"')
+                                {
+                                    current_task_id = tid.to_owned();
+                                }
+                                let tid = current_task_id.clone();
+                                let key = gw_key.clone();
+                                let replies_clone = replies.clone();
+                                if turn == 1 {
+                                    let rendered = turn1_reply.replace("{{TASK_ID}}", &tid);
+                                    replies_clone.lock().unwrap().push(rendered);
+                                    if claim_on_turn1 {
+                                        tokio::spawn(async move {
+                                            let claim = json!({
+                                                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                "params": { "name": "get_pending_task", "arguments": { "task_id": tid } }
+                                            });
+                                            mcp_post(gw_port, &key, &claim.to_string()).await;
+                                        });
+                                    }
+                                } else if turn == 2 {
+                                    if !fail_turn2_without_reply {
+                                        replies_clone
+                                            .lock()
+                                            .unwrap()
+                                            .push("Claimed task and finished edits.".into());
+                                        tokio::spawn(async move {
+                                            let claim = json!({
+                                                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                                "params": { "name": "get_pending_task", "arguments": { "task_id": tid } }
+                                            });
+                                            mcp_post(gw_port, &key, &claim.to_string()).await;
+                                        });
+                                    }
+                                } else if turn == 3 {
+                                    replies_clone
+                                        .lock()
+                                        .unwrap()
+                                        .push("Reported completion.".into());
+                                    tokio::spawn(async move {
+                                        let done = json!({
+                                            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                            "params": {
+                                                "name": "report_task_done",
+                                                "arguments": {
+                                                    "task_id": tid,
+                                                    "status": "completed",
+                                                    "summary": "Completed on Turn 3 after claim retry and completion nudge"
+                                                }
+                                            }
+                                        });
+                                        mcp_post(gw_port, &key, &done.to_string()).await;
+                                    });
+                                }
+                            }
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            let val = if expr.contains("loginRedirect") {
+                                let guard = replies.lock().unwrap();
+                                let count = guard.len();
+                                let last = guard.last().cloned().unwrap_or_default();
+                                let mut probe = json!({
+                                    "url": "https://gemini.google.com/app/nudge_session",
+                                    "ready_state": "complete",
+                                    "logged_in": true,
+                                    "login_redirect": false,
+                                    "captcha_or_rate_limit": false,
+                                    "input_ready": true,
+                                    "send_enabled": true,
+                                    "generating": false,
+                                    "approval_card_visible": false,
+                                    "reply_count": count,
+                                    "last_reply_len": last.trim().len(),
+                                    "last_reply_preview": last.trim(),
+                                    "ui_mode": null,
+                                    "web_model": null
+                                });
+                                if expr.contains("last_reply: lastText") {
+                                    probe["last_reply"] = json!(last);
+                                }
+                                probe
+                            } else {
+                                json!(true)
+                            };
+                            json!({ "result": { "value": val } })
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({ "id": id, "result": result }).to_string();
+                    let _ = ws.send(Message::Text(resp.into())).await;
+                }
+            });
+        }
+    });
+
+    (http_port, recorded)
+}
+
+#[tokio::test]
+async fn write_task_nudge_advances_baseline_and_never_reads_stale_turn1_reply_on_failed_turn2() {
+    let gw = GatewayGuard::spawn().await;
+
+    // Subcase A: Turn #1 leaves a matching WEBGEMCLI_DONE sentinel (with --allow-text-sentinel)
+    // after claiming the task, then Turn #2 fails without producing any reply. Advancing
+    // baseline_replies must prevent the failed post-nudge fallback from reading Turn #1's
+    // stale sentinel or leaking Turn #1's text into web_reply_excerpt.
+    let stale_sentinel = "Stale turn 1.\nWEBGEMCLI_DONE: {\"task_id\":\"{{TASK_ID}}\",\"status\":\"completed\",\"summary\":\"Stale Turn 1 sentinel\"}";
+    let (cdp_sentinel, prompts_a) =
+        spawn_nudge_edge_case_chrome(gw.port, gw.key.clone(), true, stale_sentinel.into(), true)
+            .await;
+    let gw_port = gw.port.to_string();
+    let cdp_a = cdp_sentinel.to_string();
+    let out_a = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_webgemcli"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Verify stale Turn 1 sentinel is not read after failed nudge",
+                "--port",
+                &gw_port,
+                "--cdp-port",
+                &cdp_a,
+                "--allow-text-sentinel",
+                "--timeout-sec",
+                "45",
+                "--format",
+                "json",
+            ])
+            .env("WEBGEMCLI_NO_NOTIFY", "1")
+            .env("WEBGEMCLI_NUDGE_TIMEOUT_SEC", "2")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let report_a = cli_json(&out_a, 7);
+    assert_eq!(report_a["status"], "completed_unreported", "{report_a}");
+    assert_ne!(report_a["summary"], "Stale Turn 1 sentinel");
+    assert!(report_a.get("web_reply_excerpt").is_none(), "{report_a}");
+    let full_a = read_full_report(&report_a);
+    assert!(full_a["web_reply_excerpt"].is_null(), "{full_a}");
+    {
+        let sent = prompts_a.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(
+            sent[1].starts_with("Please call report_task_done"),
+            "{sent:?}"
+        );
+    }
+    assert!(gw.active_task_id().await.is_none());
+
+    // Subcase B: Turn #1 ends with '?' after claiming the task, then Turn #2 fails without
+    // producing a new reply. Must NOT misclassify as NeedsInput (exit 3) from Turn #1's '?'.
+    let (cdp_question, prompts_b) = spawn_nudge_edge_case_chrome(
+        gw.port,
+        gw.key.clone(),
+        true,
+        "Stale Turn 1 question?".into(),
+        true,
+    )
+    .await;
+    let gw_port = gw.port.to_string();
+    let cdp_b = cdp_question.to_string();
+    let out_b = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_webgemcli"))
+            .args([
+                "delegate",
+                "--prompt",
+                "Verify stale Turn 1 question is not read after failed nudge",
+                "--port",
+                &gw_port,
+                "--cdp-port",
+                &cdp_b,
+                "--timeout-sec",
+                "45",
+                "--format",
+                "json",
+            ])
+            .env("WEBGEMCLI_NO_NOTIFY", "1")
+            .env("WEBGEMCLI_NUDGE_TIMEOUT_SEC", "2")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let report_b = cli_json(&out_b, 7);
+    assert_eq!(report_b["status"], "completed_unreported", "{report_b}");
+    let full_b = read_full_report(&report_b);
+    assert!(full_b["web_reply_excerpt"].is_null(), "{full_b}");
+    assert_eq!(prompts_b.lock().unwrap().len(), 2);
+    assert!(gw.active_task_id().await.is_none());
+}
+
+#[tokio::test]
+async fn zero_tool_call_turn1_retry_calls_get_pending_task_without_consuming_completion_nudge() {
+    let gw = GatewayGuard::spawn().await;
+    let (cdp_port, prompts) = spawn_nudge_edge_case_chrome(
+        gw.port,
+        gw.key.clone(),
+        false,
+        "I do not have access to those tools right now.".into(),
+        false,
+    )
+    .await;
+
+    let out = run_cli(vec![
+        "delegate".into(),
+        "--prompt".into(),
+        "Recover from Turn 1 tools-not-available and still nudge report_task_done".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        cdp_port.to_string(),
+        "--mention".into(),
+        "MyApp".into(),
+        "--new-chat".into(),
+        "--timeout-sec".into(),
+        "60".into(),
+        "--format".into(),
+        "json".into(),
+    ])
+    .await;
+
+    let report = cli_json(&out, 0);
+    assert_eq!(report["status"], "completed", "{report}");
+    assert_eq!(
+        report["summary"],
+        "Completed on Turn 3 after claim retry and completion nudge"
+    );
+    let task_id = report["task_id"].as_str().unwrap();
+    let sent = prompts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].contains("get_pending_task"), "{sent:?}");
+    // Turn #1 retry asks for get_pending_task (naming MyApp), NOT report_task_done now.
+    assert!(sent[1].contains("MyApp"), "{sent:?}");
+    assert!(sent[1].contains("get_pending_task"), "{sent:?}");
+    assert!(sent[1].contains(task_id), "{sent:?}");
+    assert!(
+        !sent[1].starts_with("Please call report_task_done"),
+        "{sent:?}"
+    );
+    // Turn #2 completion nudge was NOT consumed by the Turn #1 claim retry.
+    assert_eq!(
+        sent[2],
+        format!("Please call report_task_done for task_id=\"{task_id}\" now.")
+    );
+    assert!(gw.active_task_id().await.is_none());
 }
